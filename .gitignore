@@ -1,0 +1,36 @@
+# Build directories
+build/
+build_*/
+out/
+
+# Python virtual environment
+.venv/
+__pycache__/
+*.pyc
+
+# Game binaries and decrypted ELFs (NEVER commit game files)
+elf/
+game/
+*.iso
+*.pkg
+*.ELF
+*.elf
+*.bin
+*.BIN
+*.sprx
+*.edat
+
+# Recompiled generated sources (can be hundreds of MBs)
+recompiled/
+recompiled_*/
+spu/
+generated_*/
+
+# IDE and OS
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+Thumbs.db
+[Dd]esktop.ini
