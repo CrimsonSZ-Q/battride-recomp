@@ -1,8 +1,8 @@
 # Project Status - Kamen Rider: Battride War (BLJS10219) PC Native Recompilation
 
 ## Status Saat Ini
-- **Fase Aktif**: Fase 1 (Siapkan Binary) & Fase 2 (Analisis & Loader) **SELESAI**
-- **Menunggu**: Konfirmasi/persetujuan pengguna untuk melangkah ke **Fase 3 (Lift PPU)**
+- **Fase Aktif**: Fase 3 (Lift PPU) **SELESAI**
+- **Menunggu**: Konfirmasi pengguna untuk melangkah ke **Fase 4 (Lift SPU)**
 - **Target Executable**: Update Patch v1.02 (`EBOOT_102.ELF`) terdekripsi resmi dari Sony PKG
 - **Toolkit**: `ps3recomp` (commit `a6d76c8`)
 
@@ -22,7 +22,13 @@
   - 270 import firmware di 20 modul sistem berhasil dipetakan 100%.
   - 2 embedded SPU images berhasil diekstrak (106.464 B).
   - Batas kode (`--code-end`) ditentukan di `0x00622000`.
-- [ ] **Fase 3: Lift PPU** (Menunggu persetujuan pengguna)
-- [ ] **Fase 4: Lift SPU**
-- [ ] **Fase 5: Build CMake & Link**
-- [ ] **Fase 6: Boot Bertahap**
+- [x] **Fase 3: Lift PPU**
+  - `ppu_lifter.py` dijalankan dengan flag:
+    `--functions out\functions.json --hle-stubs out\EBOOT_102.imports.json --code-end 0x00622000 --chunks 16 -o recompiled\`
+  - Hasil: 16 file chunk C++ (`ppu_recomp_000.cpp` s.d. `ppu_recomp_015.cpp`), `ppu_recomp_table.cpp`, dan `ppu_recomp.h` (~220 MB C++ total).
+  - 24.403 fungsi PPU terangkat (termasuk tail-entry wrappers dan jump table handling).
+  - HLE NID table digenerate via `gen_hle_nids.py --all --out recompiled\ppu_hle_nids.cpp` (1.201 handler dari 93 modul).
+- [ ] **Fase 4: Lift SPU** (Tahap berikutnya)
+- [ ] **Fase 5: Build CMake & Link (M1)**
+- [ ] **Fase 6: Boot Bertahap (M2 - M5)**
+- [ ] **Fase 7: Penyempurnaan (M6)**
