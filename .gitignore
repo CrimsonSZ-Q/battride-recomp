@@ -34,3 +34,23 @@ generated_*/
 *.suo
 Thumbs.db
 [Dd]esktop.ini
+
+# Runtime config, caches, and save data
+krbw_settings.ini
+gamedata/
+
+# Large third-party binaries (keep headers like third_party/dxc/inc/dxcapi.h)
+third_party/dxc/bin/
+third_party/dxc/lib/
+*.dll
+*.exe
+*.pdb
+
+# Debug logs, shader dumps, and frame captures
+*.log
+*.bmp
+*.png
+*.hlsl
+cap_*/
+rsxcap/
+diag_*/

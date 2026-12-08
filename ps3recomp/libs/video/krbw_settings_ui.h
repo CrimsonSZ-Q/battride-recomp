@@ -1,0 +1,48 @@
+/*
+ * krbw_settings_ui.h - Minimalist Translucent F1 Settings Overlay
+ * Styled with Kamen Rider: Battride War accents (Midnight Navy, Crimson, Rider Cyan, Gold).
+ * Shared by both Direct3D 12 and Vulkan backends.
+ */
+#ifndef KRBW_SETTINGS_UI_H
+#define KRBW_SETTINGS_UI_H
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct KrbwSettingsHost {
+    int*  p_renderer;      /* 0=Direct3D 12, 1=Vulkan */
+    int*  p_shader_cache;  /* 0/1 */
+    int*  p_vsync;         /* 0/1 */
+    int*  p_fullscreen;    /* 0=windowed, 1=borderless */
+    int*  p_show_fps;      /* 0/1 */
+    int*  p_res_idx;       /* 0..3 (720p/900p/1080p/1440p) */
+    int*  p_fps_idx;       /* 0=60, 1=30, 2=Uncapped */
+    int   active_renderer; /* 0=D3D12 currently running, 1=Vulkan currently running */
+
+    void (*on_save)(void);
+    void (*on_apply_window_mode)(void);
+    void (*on_clear_cache)(void);
+    void (*on_get_status)(char* buf, size_t buf_sz);
+} KrbwSettingsHost;
+
+/* Toggle the translucent minimalist F1 Settings overlay centered over `parent`. */
+void krbw_settings_ui_toggle(HWND parent, const KrbwSettingsHost* host);
+
+/* Close the overlay if currently open. */
+void krbw_settings_ui_close(void);
+
+/* Returns 1 if the overlay window is currently open. */
+int  krbw_settings_ui_is_open(void);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* _WIN32 */
+#endif /* KRBW_SETTINGS_UI_H */
