@@ -290,7 +290,29 @@ int main(int argc, char** argv)
         _putenv("PS3_HDD0_ROOT=game/hdd0");
     }
     if (!getenv("PS3_DEV_FLASH")) {
-        _putenv("PS3_DEV_FLASH=D:/Game/Emulator/RPCS3/dev_flash");
+        if (GetFileAttributesA("dev_flash") != INVALID_FILE_ATTRIBUTES) {
+            _putenv("PS3_DEV_FLASH=dev_flash");
+        } else {
+            _putenv("PS3_DEV_FLASH=D:/Game/Emulator/RPCS3/dev_flash");
+        }
+    }
+
+    if (GetFileAttributesA(elf_file) == INVALID_FILE_ATTRIBUTES) {
+        if (GetFileAttributesA("krbw_setup.exe") != INVALID_FILE_ATTRIBUTES) {
+            int r = MessageBoxA(NULL,
+                "Game files are not installed yet (missing elf/EBOOT_102.ELF).\n\n"
+                "Would you like to launch krbw_setup.exe to install your PS3 ISO & Update v1.02 now?",
+                "Kamen Rider: Battride War - First-Time Setup",
+                MB_YESNO | MB_ICONQUESTION);
+            if (r == IDYES) {
+                STARTUPINFOA si; PROCESS_INFORMATION pi;
+                memset(&si, 0, sizeof(si)); memset(&pi, 0, sizeof(pi)); si.cb = sizeof(si);
+                if (CreateProcessA("krbw_setup.exe", (LPSTR)"\"krbw_setup.exe\"", NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+                    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+                }
+            }
+            return 0;
+        }
     }
 
     const char* vfs_root = getenv("PS3_VFS_ROOT");

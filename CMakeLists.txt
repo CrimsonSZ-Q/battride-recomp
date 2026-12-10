@@ -172,4 +172,12 @@ if(WIN32)
                 "$<TARGET_FILE_DIR:${PROJECT_NAME}>/dxil.dll"
         )
     endif()
+
+    # Standalone GUI setup installer (ISO + PKG Update v1.02 + ELF + dev_flash)
+    add_executable(krbw_setup WIN32
+        src/krbw_setup.cpp
+    )
+    target_link_libraries(krbw_setup PRIVATE
+        user32 gdi32 comctl32 comdlg32 shell32 ole32 bcrypt
+    )
 endif()

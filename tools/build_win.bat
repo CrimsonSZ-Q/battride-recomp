@@ -59,8 +59,8 @@ if "%ACTION%"=="configure" exit /b 0
 
 :do_build
 python tools\patch_fixes.py
-echo [build] Building krbw.exe with Ninja (-j 4 for memory safety)...
-cmake --build build --target krbw -- -j 4
+echo [build] Building krbw.exe and krbw_setup.exe with Ninja (-j 4 for memory safety)...
+cmake --build build --target krbw krbw_setup -- -j 4
 if errorlevel 1 (
     echo [ERROR] Build failed.
     exit /b 1

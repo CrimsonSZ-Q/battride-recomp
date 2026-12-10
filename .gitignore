@@ -2,6 +2,7 @@
 build/
 build_*/
 out/
+release/
 
 # Python virtual environment
 .venv/
