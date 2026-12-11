@@ -84,6 +84,36 @@ static const char* s_renderer_labels[2] = {
     "Vulkan"
 };
 
+static const char* s_res_scale_labels[4] = {
+    "1x (720p Native)",
+    "1.5x (1080p)",
+    "2x (1440p)",
+    "3x (2160p 4K)"
+};
+
+static const char* s_aniso_labels[5] = {
+    "Auto (Off)",
+    "2x",
+    "4x",
+    "8x",
+    "16x"
+};
+
+static const char* s_fxaa_labels[2] = {
+    "Off",
+    "FXAA 3.11"
+};
+
+static const char* s_fsr_labels[2] = {
+    "Off",
+    "AMD FSR 1.0 (EASU + RCAS)"
+};
+
+static const char* s_fg_labels[2] = {
+    "Off",
+    "On (2x GPU Optical Flow)"
+};
+
 static const char* s_ctrl_labels[4] = {
     "Auto (XInput + DS4 + KB)",
     "XInput (Xbox)",
@@ -119,7 +149,7 @@ static KrbwUiState s_ui;
  * -------------------------------------------------------------------------*/
 static int ui_row_count(int tab)
 {
-    if (tab == 0) return 7;
+    if (tab == 0) return 14;
     if (tab == 1) return 3 + cellPad_get_bind_count();
     return 5;
 }
@@ -221,13 +251,71 @@ static void ui_get_row(int tab, int row,
             *tag = "now"; *tag_col = COL_GREEN; *is_cyclable = 1;
             snprintf(desc, dsz, "Display live FPS and draw call counter in the game window title bar.");
             break;
-        case 5:
+        case 5: {
+            int sc = (s_ui.host.p_res_scale && *s_ui.host.p_res_scale >= 0 && *s_ui.host.p_res_scale < 4) ? *s_ui.host.p_res_scale : 0;
+            snprintf(label, lsz, "Internal Resolution Scale");
+            snprintf(val, vsz, "%s", s_res_scale_labels[sc]);
+            *tag = "next start"; *tag_col = COL_GOLD; *is_cyclable = 1;
+            snprintf(desc, dsz, "Scale internal 3D render targets & depth buffer (1080p/1440p/4K). Restart via Game > Restart Game.");
+            break;
+        }
+        case 6: {
+            int af = (s_ui.host.p_aniso_level && *s_ui.host.p_aniso_level >= 0 && *s_ui.host.p_aniso_level < 5) ? *s_ui.host.p_aniso_level : 0;
+            snprintf(label, lsz, "Anisotropic Filtering");
+            snprintf(val, vsz, "%s", s_aniso_labels[af]);
+            *tag = "next start"; *tag_col = COL_GOLD; *is_cyclable = 1;
+            snprintf(desc, dsz, "Sharpen textures viewed at oblique angles (floors, roads, terrain) up to 16x. Restart to apply.");
+            break;
+        }
+        case 7: {
+            int aa = (s_ui.host.p_fxaa_mode && *s_ui.host.p_fxaa_mode) ? 1 : 0;
+            snprintf(label, lsz, "Anti-Aliasing");
+            snprintf(val, vsz, "%s", s_fxaa_labels[aa]);
+            *tag = "now"; *tag_col = COL_GREEN; *is_cyclable = 1;
+            snprintf(desc, dsz, "Fast Approximate Anti-Aliasing (FXAA 3.11) to smooth jagged edges on 3D characters and stages.");
+            break;
+        }
+        case 8: {
+            int fm = (s_ui.host.p_fsr_mode && *s_ui.host.p_fsr_mode) ? 1 : 0;
+            snprintf(label, lsz, "AMD FSR 1.0 Upscaling");
+            snprintf(val, vsz, "%s", s_fsr_labels[fm]);
+            *tag = "now"; *tag_col = COL_GREEN; *is_cyclable = 1;
+            snprintf(desc, dsz, "Edge-Adaptive Spatial Upsampling (EASU) + Contrast-Adaptive Sharpening (RCAS). Works on all GPUs.");
+            break;
+        }
+        case 9: {
+            int sh = (s_ui.host.p_fsr_sharpness && *s_ui.host.p_fsr_sharpness >= 0 && *s_ui.host.p_fsr_sharpness <= 10) ? *s_ui.host.p_fsr_sharpness : 8;
+            snprintf(label, lsz, "FSR Sharpness");
+            snprintf(val, vsz, "%d%%", sh * 10);
+            *tag = "now"; *tag_col = COL_GREEN; *is_cyclable = 1;
+            snprintf(desc, dsz, "Adjust AMD FSR 1.0 RCAS sharpening intensity (0%% = soft, 80%% = default, 100%% = maximum crispness).");
+            break;
+        }
+        case 10: {
+            int fg = (s_ui.host.p_frame_gen && *s_ui.host.p_frame_gen) ? 1 : 0;
+            snprintf(label, lsz, "GPU Frame Generation");
+            snprintf(val, vsz, "%s", s_fg_labels[fg]);
+            *tag = "now"; *tag_col = COL_GREEN; *is_cyclable = 1;
+            snprintf(desc, dsz, "Built-in 2x GPU optical-flow frame interpolation (works on RTX 3060 Ti & all DX12 GPUs). Doubles smoothness.");
+            break;
+        }
+        case 11:
             snprintf(label, lsz, "Shader Cache");
             snprintf(val, vsz, "%s", (s_ui.host.p_shader_cache && *s_ui.host.p_shader_cache) ? "On" : "Off");
             *tag = "next start"; *tag_col = COL_GOLD; *is_cyclable = 1;
             snprintf(desc, dsz, "Pre-compile cached shaders at startup to eliminate gameplay stutter.");
             break;
-        case 6: {
+        case 12: {
+            int cnt = (s_ui.host.gpu_count > 0 && s_ui.host.gpu_names) ? s_ui.host.gpu_count : 1;
+            int gi = (s_ui.host.p_gpu_idx && *s_ui.host.p_gpu_idx >= 0 && *s_ui.host.p_gpu_idx < cnt) ? *s_ui.host.p_gpu_idx : 0;
+            const char* gname = (s_ui.host.gpu_names && s_ui.host.gpu_names[gi]) ? s_ui.host.gpu_names[gi] : "Auto (High Performance)";
+            snprintf(label, lsz, "Graphics Device");
+            snprintf(val, vsz, "%s", gname);
+            *tag = "next start"; *tag_col = COL_GOLD; *is_cyclable = (cnt > 1);
+            snprintf(desc, dsz, "Select preferred GPU adapter (useful on dual-GPU laptops). Apply via Game > Restart Game.");
+            break;
+        }
+        case 13: {
             int api = (s_ui.host.p_renderer && *s_ui.host.p_renderer) ? 1 : 0;
             snprintf(label, lsz, "Renderer API");
             snprintf(val, vsz, "%s", s_renderer_labels[api]);
@@ -346,13 +434,58 @@ static void ui_change_row(int delta, int activate)
             }
             break;
         case 5:
+            if (s_ui.host.p_res_scale) {
+                *s_ui.host.p_res_scale = (*s_ui.host.p_res_scale + (delta ? delta : 1) + 4) % 4;
+                s_ui.restart_dirty = 1;
+                if (s_ui.host.on_save) s_ui.host.on_save();
+            }
+            break;
+        case 6:
+            if (s_ui.host.p_aniso_level) {
+                *s_ui.host.p_aniso_level = (*s_ui.host.p_aniso_level + (delta ? delta : 1) + 5) % 5;
+                s_ui.restart_dirty = 1;
+                if (s_ui.host.on_save) s_ui.host.on_save();
+            }
+            break;
+        case 7:
+            if (s_ui.host.p_fxaa_mode) {
+                *s_ui.host.p_fxaa_mode = !(*s_ui.host.p_fxaa_mode);
+                if (s_ui.host.on_save) s_ui.host.on_save();
+            }
+            break;
+        case 8:
+            if (s_ui.host.p_fsr_mode) {
+                *s_ui.host.p_fsr_mode = !(*s_ui.host.p_fsr_mode);
+                if (s_ui.host.on_save) s_ui.host.on_save();
+            }
+            break;
+        case 9:
+            if (s_ui.host.p_fsr_sharpness) {
+                *s_ui.host.p_fsr_sharpness = (*s_ui.host.p_fsr_sharpness + (delta ? delta : 1) + 11) % 11;
+                if (s_ui.host.on_save) s_ui.host.on_save();
+            }
+            break;
+        case 10:
+            if (s_ui.host.p_frame_gen) {
+                *s_ui.host.p_frame_gen = !(*s_ui.host.p_frame_gen);
+                if (s_ui.host.on_save) s_ui.host.on_save();
+            }
+            break;
+        case 11:
             if (s_ui.host.p_shader_cache) {
                 *s_ui.host.p_shader_cache = !(*s_ui.host.p_shader_cache);
                 s_ui.restart_dirty = 1;
                 if (s_ui.host.on_save) s_ui.host.on_save();
             }
             break;
-        case 6:
+        case 12:
+            if (s_ui.host.p_gpu_idx && s_ui.host.gpu_count > 1) {
+                *s_ui.host.p_gpu_idx = (*s_ui.host.p_gpu_idx + (delta ? delta : 1) + s_ui.host.gpu_count) % s_ui.host.gpu_count;
+                s_ui.restart_dirty = 1;
+                if (s_ui.host.on_save) s_ui.host.on_save();
+            }
+            break;
+        case 13:
             if (s_ui.host.p_renderer) {
                 *s_ui.host.p_renderer = !(*s_ui.host.p_renderer);
                 s_ui.restart_dirty = (*s_ui.host.p_renderer != s_ui.host.active_renderer);

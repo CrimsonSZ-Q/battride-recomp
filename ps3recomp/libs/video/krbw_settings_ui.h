@@ -24,6 +24,15 @@ typedef struct KrbwSettingsHost {
     int*  p_show_fps;      /* 0/1 */
     int*  p_res_idx;       /* 0..3 (720p/900p/1080p/1440p) */
     int*  p_fps_idx;       /* 0=60, 1=30, 2=Uncapped */
+    int*  p_res_scale;     /* 0=1x(720p), 1=1.5x(1080p), 2=2x(1440p), 3=3x(4K) */
+    int*  p_aniso_level;   /* 0=Auto(Off), 1=2x, 2=4x, 3=8x, 4=16x */
+    int*  p_fxaa_mode;     /* 0=Off, 1=FXAA 3.11 */
+    int*  p_fsr_mode;      /* 0=Off, 1=AMD FSR 1.0 (EASU + RCAS) */
+    int*  p_fsr_sharpness; /* 0..10 (0%..100%, default 8=80%) */
+    int*  p_frame_gen;     /* 0=Off, 1=GPU Frame Gen 2x */
+    int*  p_gpu_idx;       /* 0=Auto (High Performance), 1..gpu_count-1 */
+    const char* const* gpu_names; /* index 0 = "Auto (High Performance)", 1.. = GPUs */
+    int   gpu_count;
     int   active_renderer; /* 0=D3D12 currently running, 1=Vulkan currently running */
 
     void (*on_save)(void);

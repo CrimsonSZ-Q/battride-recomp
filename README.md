@@ -12,9 +12,16 @@ An experimental native Windows PC port of **Kamen Rider: Battride War - Premium 
   - Batched, double-buffered **Direct3D 12** (default) and native **Vulkan 1.0** (HLSL → SPIR-V via `dxcompiler.dll`, no Vulkan SDK installation required).
   - Persistent **GPU Vertex Buffer Cache** + hardware index buffers + RSX split-batch merging.
   - RSX Vertex Texture (`TXL`) bone-palette skinning, dynamic fragment shader constant buffers (`b1`) for crisp 3D rendered cutscenes, and on-disk shader caching (`krbw_shader_cache.bin` / `krbw_vk_shader_cache.bin`).
+  - **Post-Processing & Visual Enhancements (Direct3D 12):**
+    - **Internal Resolution Scale** (`1x` 720p, `1.5x` 1080p, `2x` 1440p, `3x` 4K).
+    - **AMD FSR 1.0** (`EASU` directional upscaling + `RCAS` contrast-adaptive sharpening with adjustable **FSR Sharpness** `0%–100%`).
+    - **FXAA 3.11 Quality** anti-aliasing (live toggle).
+    - **Anisotropic Filtering** up to **`16x`** (supported on both Direct3D 12 and Vulkan).
+    - **Built-in GPU Optical-Flow Frame Generation 2×** (works on RTX 30-series and all D3D12 GPUs, live toggle).
+    - **Graphics Device Selector** to choose a preferred GPU adapter (ideal for dual-GPU laptops).
 - **Minimalist Translucent `F1` Settings Overlay**
   - Borderless *Battride War*-themed translucent overlay accessible anytime with **`F1`**.
-  - **Display:** Windowed / Borderless Fullscreen, Resolution presets (`720p`–`1440p`), VSync, FPS Limit (`60 / 30 / Uncapped`), FPS Title Bar, Shader Cache, and Renderer API (`Direct3D 12` / `Vulkan`).
+  - **Display:** Windowed / Borderless Fullscreen, Window Size (`720p`–`1440p`), VSync, FPS Limit (`60 / 30 / Uncapped`), FPS Title Bar, Internal Resolution Scale (`1x`–`3x`), Anisotropic Filtering (`Auto`–`16x`), Anti-Aliasing (`FXAA 3.11`), AMD FSR 1.0 + Sharpness (`0%`–`100%`), GPU Frame Generation (`2x`), Shader Cache, Graphics Device Selector, and Renderer API (`Direct3D 12` / `Vulkan`).
   - **Controller:** Input Mode (`Auto`, `XInput`, `DualShock 4 / DualSense HID`, `Keyboard Only`), live active device indicator, and **24 customizable keyboard keybinds** persisted in `krbw_settings.ini`.
   - **Game:** One-click **Restart Game**, **Exit Game**, **Clear Shader Cache**, and live shader/pipeline status.
 - **Native Audio & Video**
@@ -64,7 +71,7 @@ tools\lift_ppu.bat
 tools\build_win.bat all
 
 :: 3. (Optional) Package a distributable Release ZIP in release\
-tools\package_release.bat v0.1.0
+tools\package_release.bat v0.2.0
 ```
 
 See [docs/BUILDING.md](docs/BUILDING.md) and [docs/STATUS.md](docs/STATUS.md) for additional technical notes.

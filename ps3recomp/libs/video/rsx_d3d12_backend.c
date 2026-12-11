@@ -266,7 +266,26 @@ typedef struct {
     HWND hwnd;
     u32  width;
     u32  height;
+    float res_scale;       /* 1.0, 1.5, 2.0, 3.0 internal resolution scale */
+    u32  int_w, int_h;     /* internal scaled render resolution */
+    u32  out_w, out_h;     /* swapchain output resolution */
     int  window_closed;
+
+    /* Post-processing: Internal Res Scale + AMD FSR 1.0 (EASU+RCAS) + GPU Frame Gen 2x */
+    ID3D12RootSignature*  pp_root_sig;
+    ID3D12PipelineState*  pp_pso_blit;
+    ID3D12PipelineState*  pp_pso_fsr_easu;
+    ID3D12PipelineState*  pp_pso_fsr_rcas;
+    ID3D12PipelineState*  pp_pso_fg_interp;
+    ID3D12PipelineState*  pp_pso_fxaa;
+    ID3D12Resource*       pp_scene_rt;       /* int_w x int_h display render target */
+    ID3D12Resource*       pp_fsr_mid;        /* out_w x out_h EASU -> RCAS target */
+    ID3D12Resource*       pp_fg_hist[2];     /* out_w x out_h ping-pong FG history */
+    ID3D12DescriptorHeap* pp_rtv_heap;       /* 4 RTVs: scene, fsr_mid, fg0, fg1 */
+    ID3D12DescriptorHeap* pp_srv_heap;       /* 6 SRVs: scene, fsr_mid, fg0, fg1, fg_pair01(2), fg_pair10(2) */
+    int                   pp_ready;
+    int                   fg_cur;            /* 0 or 1: current frame slot in pp_fg_hist */
+    int                   fg_has_prev;       /* 1 once at least 1 frame rendered */
 
     /* D3D12 core */
     ID3D12Device*              device;
@@ -594,6 +613,18 @@ static int   s_settings_fullscreen   = 0;  /* default Windowed */
 static int   s_settings_show_fps     = 1;  /* default ON */
 static int   s_settings_res_idx      = 0;  /* 0=720p, 1=900p, 2=1080p, 3=1440p */
 static int   s_settings_fps_idx      = 0;  /* 0=60, 1=30, 2=Uncapped */
+static int   s_settings_res_scale    = 0;  /* 0=1x(720p), 1=1.5x(1080p), 2=2x(1440p), 3=3x(4K) */
+static int   s_settings_aniso_level  = 0;  /* 0=Auto(Off), 1=2x, 2=4x, 3=8x, 4=16x */
+static int   s_settings_fxaa_mode    = 0;  /* 0=Off, 1=FXAA 3.11 */
+static int   s_settings_fsr_mode     = 0;  /* 0=Off, 1=AMD FSR 1.0 (EASU+RCAS) */
+static int   s_settings_fsr_sharpness= 8;  /* 0..10 (0%..100%, default 80%) */
+static int   s_settings_frame_gen    = 0;  /* 0=Off, 1=GPU Frame Gen 2x */
+static int   s_settings_gpu_idx      = 0;  /* 0=Auto (High Performance), 1..N */
+#define KRBW_MAX_GPUS 8
+static char        s_d3d_gpu_buf[KRBW_MAX_GPUS][128];
+static const char* s_d3d_gpu_ptrs[KRBW_MAX_GPUS] = { "Auto (High Performance)" };
+static int         s_d3d_gpu_count = 1;
+static const float s_res_scale_vals[4] = { 1.0f, 1.5f, 2.0f, 3.0f };
 static HWND  s_settings_hwnd         = NULL;
 static HWND  s_settings_cmb_api      = NULL;
 static HWND  s_settings_chk_sc       = NULL;
@@ -652,9 +683,37 @@ static void settings_load(void)
                    sscanf(line, "fps_limit=%d", &val) == 1) {
             for (int i = 0; i < KRBW_FPS_PRESET_COUNT; i++)
                 if (s_fps_presets[i] == val) { s_settings_fps_idx = i; break; }
+        } else if (sscanf(line, "res_scale = %d", &val) == 1 ||
+                   sscanf(line, "res_scale=%d", &val) == 1) {
+            if (val >= 0 && val < 4) s_settings_res_scale = val;
+        } else if (sscanf(line, "aniso_level = %d", &val) == 1 ||
+                   sscanf(line, "aniso_level=%d", &val) == 1) {
+            if (val >= 0 && val < 5) s_settings_aniso_level = val;
+        } else if (sscanf(line, "fxaa_mode = %d", &val) == 1 ||
+                   sscanf(line, "fxaa_mode=%d", &val) == 1) {
+            s_settings_fxaa_mode = val ? 1 : 0;
+        } else if (sscanf(line, "fsr_mode = %d", &val) == 1 ||
+                   sscanf(line, "fsr_mode=%d", &val) == 1) {
+            s_settings_fsr_mode = val ? 1 : 0;
+        } else if (sscanf(line, "fsr_sharpness = %d", &val) == 1 ||
+                   sscanf(line, "fsr_sharpness=%d", &val) == 1) {
+            if (val >= 0 && val <= 10) s_settings_fsr_sharpness = val;
+        } else if (sscanf(line, "frame_gen = %d", &val) == 1 ||
+                   sscanf(line, "frame_gen=%d", &val) == 1) {
+            s_settings_frame_gen = val ? 1 : 0;
+        } else if (sscanf(line, "gpu_idx = %d", &val) == 1 ||
+                   sscanf(line, "gpu_idx=%d", &val) == 1) {
+            if (val >= 0 && val < KRBW_MAX_GPUS) s_settings_gpu_idx = val;
         }
     }
     fclose(f);
+    { const char* e = getenv("KRBW_RES_SCALE");     if (e && *e) { int v = atoi(e); if (v >= 0 && v < 4) s_settings_res_scale = v; } }
+    { const char* e = getenv("KRBW_ANISO");         if (e && *e) { int v = atoi(e); if (v >= 0 && v < 5) s_settings_aniso_level = v; } }
+    { const char* e = getenv("KRBW_FXAA");          if (e && *e) s_settings_fxaa_mode = atoi(e) ? 1 : 0; }
+    { const char* e = getenv("KRBW_FSR");           if (e && *e) s_settings_fsr_mode  = atoi(e) ? 1 : 0; }
+    { const char* e = getenv("KRBW_FSR_SHARPNESS"); if (e && *e) { int v = atoi(e); if (v >= 0 && v <= 10) s_settings_fsr_sharpness = v; } }
+    { const char* e = getenv("KRBW_FRAME_GEN");     if (e && *e) s_settings_frame_gen = atoi(e) ? 1 : 0; }
+    { const char* e = getenv("KRBW_GPU_IDX");       if (e && *e) { int v = atoi(e); if (v >= 0 && v < KRBW_MAX_GPUS) s_settings_gpu_idx = v; } }
     cellPad_load_config_file(KRBW_SETTINGS_FILE);
 }
 
@@ -663,13 +722,20 @@ static void settings_save(void)
     FILE* f = fopen(KRBW_SETTINGS_FILE, "w");
     if (!f) return;
     fprintf(f, "[graphics]\n");
-    fprintf(f, "renderer=%s\n",     s_settings_renderer ? "vulkan" : "d3d12");
-    fprintf(f, "shader_cache=%d\n", s_settings_shader_cache ? 1 : 0);
-    fprintf(f, "vsync=%d\n",        s_settings_vsync        ? 1 : 0);
-    fprintf(f, "fullscreen=%d\n",   s_settings_fullscreen   ? 1 : 0);
-    fprintf(f, "resolution=%d\n",   s_settings_res_idx);
-    fprintf(f, "fps_limit=%d\n",    rsx_d3d12_get_fps_limit());
-    fprintf(f, "show_fps=%d\n",     s_settings_show_fps     ? 1 : 0);
+    fprintf(f, "renderer=%s\n",       s_settings_renderer ? "vulkan" : "d3d12");
+    fprintf(f, "shader_cache=%d\n",   s_settings_shader_cache ? 1 : 0);
+    fprintf(f, "vsync=%d\n",          s_settings_vsync        ? 1 : 0);
+    fprintf(f, "fullscreen=%d\n",     s_settings_fullscreen   ? 1 : 0);
+    fprintf(f, "resolution=%d\n",     s_settings_res_idx);
+    fprintf(f, "fps_limit=%d\n",      rsx_d3d12_get_fps_limit());
+    fprintf(f, "show_fps=%d\n",       s_settings_show_fps     ? 1 : 0);
+    fprintf(f, "res_scale=%d\n",      s_settings_res_scale);
+    fprintf(f, "aniso_level=%d\n",    s_settings_aniso_level);
+    fprintf(f, "fxaa_mode=%d\n",      s_settings_fxaa_mode    ? 1 : 0);
+    fprintf(f, "fsr_mode=%d\n",       s_settings_fsr_mode     ? 1 : 0);
+    fprintf(f, "fsr_sharpness=%d\n",  s_settings_fsr_sharpness);
+    fprintf(f, "frame_gen=%d\n",      s_settings_frame_gen    ? 1 : 0);
+    fprintf(f, "gpu_idx=%d\n",        s_settings_gpu_idx);
     cellPad_save_config_section(f);
     fclose(f);
 }
@@ -1010,6 +1076,15 @@ static void settings_menu_toggle(HWND parent)
     host.p_show_fps           = &s_settings_show_fps;
     host.p_res_idx            = &s_settings_res_idx;
     host.p_fps_idx            = &s_settings_fps_idx;
+    host.p_res_scale          = &s_settings_res_scale;
+    host.p_aniso_level        = &s_settings_aniso_level;
+    host.p_fxaa_mode          = &s_settings_fxaa_mode;
+    host.p_fsr_mode           = &s_settings_fsr_mode;
+    host.p_fsr_sharpness      = &s_settings_fsr_sharpness;
+    host.p_frame_gen          = &s_settings_frame_gen;
+    host.p_gpu_idx            = &s_settings_gpu_idx;
+    host.gpu_names            = s_d3d_gpu_ptrs;
+    host.gpu_count            = s_d3d_gpu_count;
     host.active_renderer      = 0;
     host.on_save              = settings_save;
     host.on_apply_window_mode = settings_apply_window_mode;
@@ -1359,35 +1434,60 @@ static int init_d3d12(u32 width, u32 height)
         return -1;
     }
 
-    /* Create D3D12 device. On a dual-GPU laptop a NULL adapter usually lands on
-     * the integrated GPU; explicitly pick the high-performance (discrete)
-     * adapter via IDXGIFactory6. Set CELLMARK_IGPU to force the low-power one
-     * (for A/B testing a suspected iGPU-driver stall). */
+    /* Enumerate hardware GPUs and create D3D12 device.
+     * Index 0 = Auto (High Performance), Index 1..N = user-selected adapter. */
     {
+        snprintf(s_d3d_gpu_buf[0], sizeof(s_d3d_gpu_buf[0]), "Auto (High Performance)");
+        s_d3d_gpu_ptrs[0] = s_d3d_gpu_buf[0];
+        s_d3d_gpu_count = 1;
+
         IDXGIFactory6* factory6 = NULL;
         if (SUCCEEDED(factory->lpVtbl->QueryInterface(
                 factory, &IID_IDXGIFactory6, (void**)&factory6))) {
             DXGI_GPU_PREFERENCE pref = getenv("CELLMARK_IGPU")
                 ? DXGI_GPU_PREFERENCE_MINIMUM_POWER
                 : DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE;
+            IDXGIAdapter1* hw_adapters[KRBW_MAX_GPUS];
+            int hw_count = 0;
             IDXGIAdapter1* adapter = NULL;
             for (UINT ai = 0; factory6->lpVtbl->EnumAdapterByGpuPreference(
                      factory6, ai, pref, &IID_IDXGIAdapter1, (void**)&adapter)
                      != DXGI_ERROR_NOT_FOUND; ai++) {
                 DXGI_ADAPTER_DESC1 ad;
                 adapter->lpVtbl->GetDesc1(adapter, &ad);
-                if (!(ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
-                    SUCCEEDED(D3D12CreateDevice((IUnknown*)adapter,
-                        D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device,
-                        (void**)&s_d3d.device))) {
-                    printf("[D3D12] adapter: %ls (VRAM %llu MB)\n", ad.Description,
-                           (unsigned long long)(ad.DedicatedVideoMemory >> 20));
+                if (!(ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && hw_count < KRBW_MAX_GPUS - 1) {
+                    char aname[96] = {0};
+                    WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, aname, sizeof(aname) - 1, NULL, NULL);
+                    snprintf(s_d3d_gpu_buf[s_d3d_gpu_count], sizeof(s_d3d_gpu_buf[0]),
+                             "%s (%llu MB)", aname, (unsigned long long)(ad.DedicatedVideoMemory >> 20));
+                    s_d3d_gpu_ptrs[s_d3d_gpu_count] = s_d3d_gpu_buf[s_d3d_gpu_count];
+                    hw_adapters[hw_count++] = adapter;
+                    s_d3d_gpu_count++;
+                } else {
                     adapter->lpVtbl->Release(adapter);
-                    break;
                 }
-                adapter->lpVtbl->Release(adapter);
                 adapter = NULL;
             }
+            if (s_settings_gpu_idx < 0 || s_settings_gpu_idx >= s_d3d_gpu_count)
+                s_settings_gpu_idx = 0;
+
+            /* Try user-selected GPU first, then fall back to Auto order */
+            if (s_settings_gpu_idx > 0 && (s_settings_gpu_idx - 1) < hw_count) {
+                IDXGIAdapter1* sel = hw_adapters[s_settings_gpu_idx - 1];
+                if (SUCCEEDED(D3D12CreateDevice((IUnknown*)sel, D3D_FEATURE_LEVEL_11_0,
+                                                &IID_ID3D12Device, (void**)&s_d3d.device))) {
+                    printf("[D3D12] adapter (selected #%d): %s\n",
+                           s_settings_gpu_idx, s_d3d_gpu_buf[s_settings_gpu_idx]);
+                }
+            }
+            for (int hi = 0; hi < hw_count && !s_d3d.device; hi++) {
+                if (SUCCEEDED(D3D12CreateDevice((IUnknown*)hw_adapters[hi], D3D_FEATURE_LEVEL_11_0,
+                                                &IID_ID3D12Device, (void**)&s_d3d.device))) {
+                    printf("[D3D12] adapter: %s\n", s_d3d_gpu_buf[hi + 1]);
+                }
+            }
+            for (int hi = 0; hi < hw_count; hi++)
+                hw_adapters[hi]->lpVtbl->Release(hw_adapters[hi]);
             factory6->lpVtbl->Release(factory6);
         }
     }
@@ -1413,10 +1513,29 @@ static int init_d3d12(u32 width, u32 height)
         return -1;
     }
 
+    /* Compute Internal Resolution Scale & Swapchain Output Resolution */
+    {
+        int sc_idx = (s_settings_res_scale >= 0 && s_settings_res_scale < 4) ? s_settings_res_scale : 0;
+        int rp_idx = (s_settings_res_idx >= 0 && s_settings_res_idx < KRBW_RES_PRESET_COUNT) ? s_settings_res_idx : 0;
+        s_d3d.res_scale = s_res_scale_vals[sc_idx];
+        s_d3d.int_w = (u32)(width  * s_d3d.res_scale + 0.5f);
+        s_d3d.int_h = (u32)(height * s_d3d.res_scale + 0.5f);
+        s_d3d.out_w = s_res_presets[rp_idx].w;
+        s_d3d.out_h = s_res_presets[rp_idx].h;
+        if (s_d3d.int_w > s_d3d.out_w) { s_d3d.out_w = s_d3d.int_w; s_d3d.out_h = s_d3d.int_h; }
+        if (s_d3d.out_w > 3840) { s_d3d.out_w = 3840; s_d3d.out_h = 2160; }
+        fprintf(stderr, "[D3D12] Scale=%.1fx | Internal=%ux%u | Output=%ux%u | AF=%ux | FXAA=%s | FSR=%s(%d%%) | FG=%s\n",
+                (double)s_d3d.res_scale, s_d3d.int_w, s_d3d.int_h, s_d3d.out_w, s_d3d.out_h,
+                s_settings_aniso_level > 0 ? (1u << s_settings_aniso_level) : 1u,
+                s_settings_fxaa_mode ? "ON" : "OFF",
+                s_settings_fsr_mode ? "ON" : "OFF", s_settings_fsr_sharpness * 10,
+                s_settings_frame_gen ? "2x" : "OFF");
+    }
+
     /* Create swap chain */
     DXGI_SWAP_CHAIN_DESC1 sc_desc = {0};
-    sc_desc.Width = width;
-    sc_desc.Height = height;
+    sc_desc.Width = s_d3d.out_w;
+    sc_desc.Height = s_d3d.out_h;
     sc_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     sc_desc.SampleDesc.Count = 1;
     sc_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -1501,8 +1620,8 @@ static int init_d3d12(u32 width, u32 height)
          * this DSV is shared by every pass -- with a window-sized depth
          * buffer, draws into larger offscreen RTs (wave's 1920x1080 input
          * image) were silently cropped to the window rect. */
-        depth_desc.Width              = 2048;
-        depth_desc.Height             = 2048;
+        depth_desc.Width              = (s_d3d.int_w > 2048u) ? s_d3d.int_w : 2048u;
+        depth_desc.Height             = (s_d3d.int_h > 2048u) ? s_d3d.int_h : 2048u;
         depth_desc.DepthOrArraySize   = 1;
         depth_desc.MipLevels          = 1;
         depth_desc.Format             = DXGI_FORMAT_D24_UNORM_S8_UINT;
@@ -1931,7 +2050,13 @@ static int init_d3d12(u32 width, u32 height)
 
         D3D12_STATIC_SAMPLER_DESC samp[RSX_MAX_TEX_UNITS + RSX_MAX_VTEX_UNITS] = {0};
         for (int _s = 0; _s < RSX_MAX_TEX_UNITS; _s++) {
-            samp[_s].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+            if (s_settings_aniso_level > 0 && s_settings_aniso_level <= 4) {
+                samp[_s].Filter = D3D12_FILTER_ANISOTROPIC;
+                samp[_s].MaxAnisotropy = (UINT)(1u << s_settings_aniso_level);
+            } else {
+                samp[_s].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+                samp[_s].MaxAnisotropy = 1;
+            }
             samp[_s].AddressU = samp[_s].AddressV = samp[_s].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
             samp[_s].ShaderRegister = (UINT)_s;
             samp[_s].MaxLOD = D3D12_FLOAT32_MAX;
@@ -2032,6 +2157,374 @@ static int init_d3d12(u32 width, u32 height)
                (void*)s_d3d.vp_root_sig, (void*)s_d3d.vp_vb, (void*)s_d3d.vp_cb);
     }
 
+    /* ---------------------------------------------------------------
+     * Post-Processing Pipeline: Internal Res Scale + AMD FSR 1.0 + GPU FG 2x
+     * ---------------------------------------------------------------*/
+    {
+        D3D12_DESCRIPTOR_RANGE sr = {0};
+        sr.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        sr.NumDescriptors = 2; sr.BaseShaderRegister = 0; sr.RegisterSpace = 0;
+        sr.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+        D3D12_ROOT_PARAMETER rp[2]; memset(rp, 0, sizeof(rp));
+        rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        rp[0].Constants.ShaderRegister = 0; rp[0].Constants.Num32BitValues = 8;
+        rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rp[1].DescriptorTable.NumDescriptorRanges = 1;
+        rp[1].DescriptorTable.pDescriptorRanges = &sr;
+        rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_STATIC_SAMPLER_DESC ss[2]; memset(ss, 0, sizeof(ss));
+        ss[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        ss[0].AddressU = ss[0].AddressV = ss[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        ss[0].ShaderRegister = 0; ss[0].MaxLOD = D3D12_FLOAT32_MAX;
+        ss[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        ss[1].Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+        ss[1].AddressU = ss[1].AddressV = ss[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        ss[1].ShaderRegister = 1; ss[1].MaxLOD = D3D12_FLOAT32_MAX;
+        ss[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_ROOT_SIGNATURE_DESC rsd = {0};
+        rsd.NumParameters = 2; rsd.pParameters = rp;
+        rsd.NumStaticSamplers = 2; rsd.pStaticSamplers = ss;
+        rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+                  | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+                  | D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS;
+
+        ID3DBlob *sig = NULL, *err = NULL;
+        if (SUCCEEDED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) && sig) {
+            s_d3d.device->lpVtbl->CreateRootSignature(s_d3d.device, 0,
+                sig->lpVtbl->GetBufferPointer(sig), sig->lpVtbl->GetBufferSize(sig),
+                &IID_ID3D12RootSignature, (void**)&s_d3d.pp_root_sig);
+            sig->lpVtbl->Release(sig);
+        }
+        if (err) { err->lpVtbl->Release(err); err = NULL; }
+
+        static const char pp_vs_src[] =
+            "struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+            "VSOut main(uint id : SV_VertexID) {\n"
+            "    VSOut o;\n"
+            "    o.uv = float2((id << 1) & 2, id & 2);\n"
+            "    o.pos = float4(o.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);\n"
+            "    return o;\n"
+            "}\n";
+
+        static const char pp_ps_blit_src[] =
+            "Texture2D t0 : register(t0); SamplerState sLin : register(s0);\n"
+            "struct PSIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+            "float4 main(PSIn i) : SV_TARGET { return float4(t0.Sample(sLin, i.uv).rgb, 1.0); }\n";
+
+        /* AMD FSR 1.0 EASU: Edge-Adaptive Spatial Upsampling (12-tap directional cubic + anti-ringing) */
+        static const char pp_ps_easu_src[] =
+            "cbuffer CB : register(b0) { float4 dim; float4 cfg; };\n"
+            "Texture2D t0 : register(t0); SamplerState sPt : register(s1);\n"
+            "struct PSIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+            "float luma(float3 c) { return c.g * 0.5 + (c.r + c.b) * 0.25; }\n"
+            "void easuDir(inout float2 dir, inout float len, float2 pp, bool biS, bool biT, bool biU, bool biV,\n"
+            "             float lA, float lB, float lC, float lD, float lE) {\n"
+            "    float w = 0.0;\n"
+            "    if (biS) w = (1.0 - pp.x) * (1.0 - pp.y);\n"
+            "    if (biT) w = pp.x * (1.0 - pp.y);\n"
+            "    if (biU) w = (1.0 - pp.x) * pp.y;\n"
+            "    if (biV) w = pp.x * pp.y;\n"
+            "    float dc = lD - lC, cb = lC - lB;\n"
+            "    float lx = max(abs(dc), abs(cb));\n"
+            "    float dx = lD - lB; dir.x += dx * w;\n"
+            "    lx = saturate(abs(dx) / max(lx, 1e-5)); lx *= lx;\n"
+            "    float ec = lE - lC, ca = lC - lA;\n"
+            "    float ly = max(abs(ec), abs(ca));\n"
+            "    float dy = lE - lA; dir.y += dy * w;\n"
+            "    ly = saturate(abs(dy) / max(ly, 1e-5)); ly *= ly;\n"
+            "    len += (lx + ly) * w;\n"
+            "}\n"
+            "float3 tap(float2 tc, float2 off, float2 inv) { return t0.SampleLevel(sPt, tc + off * inv, 0).rgb; }\n"
+            "float4 main(PSIn i) : SV_TARGET {\n"
+            "    float2 inv = 1.0 / dim.xy;\n"
+            "    float2 pp = i.uv * dim.xy - 0.5;\n"
+            "    float2 fp = floor(pp);\n"
+            "    pp -= fp;\n"
+            "    float2 tc = (fp + 0.5) * inv;\n"
+            "    float3 b = tap(tc, float2( 0,-1), inv); float3 c = tap(tc, float2( 1,-1), inv);\n"
+            "    float3 e = tap(tc, float2(-1, 0), inv); float3 f = tap(tc, float2( 0, 0), inv);\n"
+            "    float3 g = tap(tc, float2( 1, 0), inv); float3 h = tap(tc, float2( 2, 0), inv);\n"
+            "    float3 ii= tap(tc, float2(-1, 1), inv); float3 j = tap(tc, float2( 0, 1), inv);\n"
+            "    float3 k = tap(tc, float2( 1, 1), inv); float3 l = tap(tc, float2( 2, 1), inv);\n"
+            "    float3 n = tap(tc, float2( 0, 2), inv); float3 o = tap(tc, float2( 1, 2), inv);\n"
+            "    float bL=luma(b),cL=luma(c),eL=luma(e),fL=luma(f),gL=luma(g),hL=luma(h);\n"
+            "    float iL=luma(ii),jL=luma(j),kL=luma(k),lL=luma(l),nL=luma(n),oL=luma(o);\n"
+            "    float2 dir = 0.0; float len = 0.0;\n"
+            "    easuDir(dir,len,pp,true, false,false,false, bL,eL,fL,gL,jL);\n"
+            "    easuDir(dir,len,pp,false,true, false,false, cL,fL,gL,hL,kL);\n"
+            "    easuDir(dir,len,pp,false,false,true, false, fL,iL,jL,kL,nL);\n"
+            "    easuDir(dir,len,pp,false,false,false,true,  gL,jL,kL,lL,oL);\n"
+            "    float dl = dot(dir, dir);\n"
+            "    if (dl < 1e-6) dir = float2(1.0, 0.0); else dir *= rsqrt(dl);\n"
+            "    len = saturate(len * 0.5); len *= len;\n"
+            "    float stretch = 1.0 / max(abs(dir.x), abs(dir.y));\n"
+            "    float2 len2 = float2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);\n"
+            "    float lob = 0.5 - 0.29 * len;\n"
+            "    float clp = 1.0 / lob;\n"
+            "    float3 mn4 = min(min(f, g), min(j, k));\n"
+            "    float3 mx4 = max(max(f, g), max(j, k));\n"
+            "    float3 aC = 0.0; float aW = 0.0;\n"
+            "    float2 offs[12] = { float2(0,-1),float2(1,-1),float2(-1,0),float2(0,0),float2(1,0),float2(2,0),\n"
+            "                        float2(-1,1),float2(0,1),float2(1,1),float2(2,1),float2(0,2),float2(1,2) };\n"
+            "    float3 cols[12] = { b,c,e,f,g,h,ii,j,k,l,n,o };\n"
+            "    [unroll] for (int t = 0; t < 12; t++) {\n"
+            "        float2 v = offs[t] - pp;\n"
+            "        float2 rv = float2(v.x * dir.x + v.y * dir.y, v.x * -dir.y + v.y * dir.x) * len2;\n"
+            "        float d2 = min(dot(rv, rv), clp);\n"
+            "        float wB = 0.4 * d2 - 1.0; float wA = lob * d2 - 1.0;\n"
+            "        wB = wB * wB * 1.5625 - 0.5625; wA *= wA;\n"
+            "        float w = wB * wA;\n"
+            "        aC += cols[t] * w; aW += w;\n"
+            "    }\n"
+            "    return float4(clamp(aC / max(aW, 1e-5), mn4, mx4), 1.0);\n"
+            "}\n";
+
+        /* AMD FSR 1.0 RCAS: Robust Contrast-Adaptive Sharpening */
+        static const char pp_ps_rcas_src[] =
+            "cbuffer CB : register(b0) { float4 dim; float4 cfg; };\n"
+            "Texture2D t0 : register(t0); SamplerState sPt : register(s1);\n"
+            "struct PSIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+            "float4 main(PSIn i) : SV_TARGET {\n"
+            "    float2 inv = 1.0 / dim.zw;\n"
+            "    float3 b = t0.SampleLevel(sPt, i.uv + float2( 0,-1)*inv, 0).rgb;\n"
+            "    float3 d = t0.SampleLevel(sPt, i.uv + float2(-1, 0)*inv, 0).rgb;\n"
+            "    float3 e = t0.SampleLevel(sPt, i.uv, 0).rgb;\n"
+            "    float3 f = t0.SampleLevel(sPt, i.uv + float2( 1, 0)*inv, 0).rgb;\n"
+            "    float3 h = t0.SampleLevel(sPt, i.uv + float2( 0, 1)*inv, 0).rgb;\n"
+            "    float bL = b.g*0.5 + (b.r+b.b)*0.25;\n"
+            "    float dL = d.g*0.5 + (d.r+d.b)*0.25;\n"
+            "    float eL = e.g*0.5 + (e.r+e.b)*0.25;\n"
+            "    float fL = f.g*0.5 + (f.r+f.b)*0.25;\n"
+            "    float hL = h.g*0.5 + (h.r+h.b)*0.25;\n"
+            "    float mnL = min(min(min(bL,dL),min(fL,hL)), eL);\n"
+            "    float mxL = max(max(max(bL,dL),max(fL,hL)), eL);\n"
+            "    float hi = (1.0 - mxL) / max(4.0 * mxL, 1e-5);\n"
+            "    float lo = mnL / max(4.0 * mnL - 4.0, -1e-5);\n"
+            "    float lobe = max(-0.1875, min(max(hi, lo), 0.0)) * cfg.x;\n"
+            "    float3 outC = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);\n"
+            "    return float4(saturate(outC), 1.0);\n"
+            "}\n";
+
+        /* Built-in GPU Optical-Flow Frame Generation 2x (works on RTX 3060 Ti & all DX12 GPUs) */
+        static const char pp_ps_fg_src[] =
+            "cbuffer CB : register(b0) { float4 dim; float4 cfg; };\n"
+            "Texture2D tPrev : register(t0); Texture2D tCurr : register(t1);\n"
+            "SamplerState sLin : register(s0);\n"
+            "struct PSIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+            "float lum(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }\n"
+            "float sad3x3(float2 uv, float2 mv, float2 inv) {\n"
+            "    float s = 0.0;\n"
+            "    [unroll] for (int dy = -1; dy <= 1; dy++) {\n"
+            "        [unroll] for (int dx = -1; dx <= 1; dx++) {\n"
+            "            float2 o = float2(dx, dy) * inv * 2.0;\n"
+            "            float p = lum(tPrev.SampleLevel(sLin, uv + o - mv, 0).rgb);\n"
+            "            float c = lum(tCurr.SampleLevel(sLin, uv + o + mv, 0).rgb);\n"
+            "            s += abs(p - c);\n"
+            "        }\n"
+            "    }\n"
+            "    return s * (1.0 / 9.0);\n"
+            "}\n"
+            "float4 main(PSIn i) : SV_TARGET {\n"
+            "    float2 inv = 1.0 / dim.zw;\n"
+            "    float3 c0 = tPrev.SampleLevel(sLin, i.uv, 0).rgb;\n"
+            "    float3 c1 = tCurr.SampleLevel(sLin, i.uv, 0).rgb;\n"
+            "    float zero_sad = sad3x3(i.uv, float2(0, 0), inv);\n"
+            "    /* Static pixel / HUD: keep razor-sharp without warping */\n"
+            "    if (zero_sad < 0.008) return float4(c1, 1.0);\n"
+            "    float2 best_mv = float2(0, 0);\n"
+            "    float  best_sad = zero_sad;\n"
+            "    /* Coarse 8-direction search (6px step) */\n"
+            "    static const float2 dirs[8] = {\n"
+            "        float2(1,0), float2(-1,0), float2(0,1), float2(0,-1),\n"
+            "        float2(0.707,0.707), float2(-0.707,0.707), float2(0.707,-0.707), float2(-0.707,-0.707)\n"
+            "    };\n"
+            "    [unroll] for (int d = 0; d < 8; d++) {\n"
+            "        float2 mv = dirs[d] * inv * 6.0;\n"
+            "        float s = sad3x3(i.uv, mv, inv);\n"
+            "        if (s < best_sad) { best_sad = s; best_mv = mv; }\n"
+            "    }\n"
+            "    /* Fine refinement (2px step around best coarse MV) */\n"
+            "    float2 base_mv = best_mv;\n"
+            "    [unroll] for (int f = 0; f < 4; f++) {\n"
+            "        float2 mv = base_mv + dirs[f] * inv * 2.0;\n"
+            "        float s = sad3x3(i.uv, mv, inv);\n"
+            "        if (s < best_sad) { best_sad = s; best_mv = mv; }\n"
+            "    }\n"
+            "    /* Scene-cut / occlusion guard: if match is poor, fall back cleanly to current frame */\n"
+            "    float conf = saturate(1.0 - (best_sad - 0.04) * 5.0);\n"
+            "    float3 wp = tPrev.SampleLevel(sLin, saturate(i.uv - best_mv), 0).rgb;\n"
+            "    float3 wc = tCurr.SampleLevel(sLin, saturate(i.uv + best_mv), 0).rgb;\n"
+            "    float3 mid = lerp(wp, wc, 0.5);\n"
+            "    return float4(lerp(c1, mid, conf), 1.0);\n"
+            "}\n";
+
+        /* FXAA 3.11 Quality Anti-Aliasing */
+        static const char pp_ps_fxaa_src[] =
+            "cbuffer CB : register(b0) { float4 dim; float4 cfg; };\n"
+            "Texture2D t0 : register(t0); SamplerState sLin : register(s0);\n"
+            "struct PSIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
+            "float fxLuma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }\n"
+            "float4 main(PSIn i) : SV_TARGET {\n"
+            "    float2 inv = 1.0 / dim.zw;\n"
+            "    float3 rgbM = t0.SampleLevel(sLin, i.uv, 0).rgb;\n"
+            "    float lumaM  = fxLuma(rgbM);\n"
+            "    float lumaN  = fxLuma(t0.SampleLevel(sLin, i.uv + float2( 0,-1)*inv, 0).rgb);\n"
+            "    float lumaS  = fxLuma(t0.SampleLevel(sLin, i.uv + float2( 0, 1)*inv, 0).rgb);\n"
+            "    float lumaW  = fxLuma(t0.SampleLevel(sLin, i.uv + float2(-1, 0)*inv, 0).rgb);\n"
+            "    float lumaE  = fxLuma(t0.SampleLevel(sLin, i.uv + float2( 1, 0)*inv, 0).rgb);\n"
+            "    float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));\n"
+            "    float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));\n"
+            "    float range = lumaMax - lumaMin;\n"
+            "    if (range < max(0.0312, lumaMax * 0.125)) return float4(rgbM, 1.0);\n"
+            "    float lumaNW = fxLuma(t0.SampleLevel(sLin, i.uv + float2(-1,-1)*inv, 0).rgb);\n"
+            "    float lumaNE = fxLuma(t0.SampleLevel(sLin, i.uv + float2( 1,-1)*inv, 0).rgb);\n"
+            "    float lumaSW = fxLuma(t0.SampleLevel(sLin, i.uv + float2(-1, 1)*inv, 0).rgb);\n"
+            "    float lumaSE = fxLuma(t0.SampleLevel(sLin, i.uv + float2( 1, 1)*inv, 0).rgb);\n"
+            "    float lumaNS = lumaN + lumaS;\n"
+            "    float lumaWE = lumaW + lumaE;\n"
+            "    float subpix = saturate(abs((2.0*(lumaNS+lumaWE) + lumaNW+lumaNE+lumaSW+lumaSE)*(1.0/12.0) - lumaM) / range);\n"
+            "    subpix = (-2.0 * subpix + 3.0) * subpix * subpix;\n"
+            "    subpix = subpix * subpix * 0.75;\n"
+            "    float edgeH = abs(-2.0*lumaW + lumaNW + lumaSW) + abs(-2.0*lumaM + lumaNS)*2.0 + abs(-2.0*lumaE + lumaNE + lumaSE);\n"
+            "    float edgeV = abs(-2.0*lumaN + lumaNW + lumaNE) + abs(-2.0*lumaM + lumaWE)*2.0 + abs(-2.0*lumaS + lumaSW + lumaSE);\n"
+            "    bool isHorz = (edgeH >= edgeV);\n"
+            "    float luma1 = isHorz ? lumaN : lumaW;\n"
+            "    float luma2 = isHorz ? lumaS : lumaE;\n"
+            "    float grad1 = abs(luma1 - lumaM);\n"
+            "    float grad2 = abs(luma2 - lumaM);\n"
+            "    float stepLen = isHorz ? inv.y : inv.x;\n"
+            "    float lumaLocalAvg;\n"
+            "    if (grad1 >= grad2) { stepLen = -stepLen; lumaLocalAvg = 0.5 * (luma1 + lumaM); }\n"
+            "    else                { lumaLocalAvg = 0.5 * (luma2 + lumaM); }\n"
+            "    float gradScaled = 0.25 * max(grad1, grad2);\n"
+            "    float2 curUv = i.uv;\n"
+            "    if (isHorz) curUv.y += stepLen * 0.5; else curUv.x += stepLen * 0.5;\n"
+            "    float2 off = isHorz ? float2(inv.x, 0.0) : float2(0.0, inv.y);\n"
+            "    float2 uv1 = curUv - off, uv2 = curUv + off;\n"
+            "    float lumaEnd1 = fxLuma(t0.SampleLevel(sLin, uv1, 0).rgb) - lumaLocalAvg;\n"
+            "    float lumaEnd2 = fxLuma(t0.SampleLevel(sLin, uv2, 0).rgb) - lumaLocalAvg;\n"
+            "    bool done1 = abs(lumaEnd1) >= gradScaled;\n"
+            "    bool done2 = abs(lumaEnd2) >= gradScaled;\n"
+            "    static const float steps[5] = { 1.5, 2.0, 2.0, 4.0, 8.0 };\n"
+            "    [unroll] for (int s = 0; s < 5; s++) {\n"
+            "        if (!done1) { uv1 -= off * steps[s]; lumaEnd1 = fxLuma(t0.SampleLevel(sLin, uv1, 0).rgb) - lumaLocalAvg; done1 = abs(lumaEnd1) >= gradScaled; }\n"
+            "        if (!done2) { uv2 += off * steps[s]; lumaEnd2 = fxLuma(t0.SampleLevel(sLin, uv2, 0).rgb) - lumaLocalAvg; done2 = abs(lumaEnd2) >= gradScaled; }\n"
+            "    }\n"
+            "    float dist1 = isHorz ? (i.uv.x - uv1.x) : (i.uv.y - uv1.y);\n"
+            "    float dist2 = isHorz ? (uv2.x - i.uv.x) : (uv2.y - i.uv.y);\n"
+            "    float distMin = min(dist1, dist2);\n"
+            "    bool goodSpan = ((dist1 < dist2) ? lumaEnd1 : lumaEnd2) < 0.0 != ((lumaM - lumaLocalAvg) < 0.0);\n"
+            "    float pixelOff = goodSpan ? (-distMin / max(dist1 + dist2, 1e-5) + 0.5) : 0.0;\n"
+            "    float finalOff = max(pixelOff, subpix);\n"
+            "    float2 finalUv = i.uv;\n"
+            "    if (isHorz) finalUv.y += finalOff * stepLen; else finalUv.x += finalOff * stepLen;\n"
+            "    return float4(t0.SampleLevel(sLin, finalUv, 0).rgb, 1.0);\n"
+            "}\n";
+
+        ID3DBlob *vsb = NULL, *psb = NULL;
+        D3DCompile(pp_vs_src, sizeof(pp_vs_src) - 1, NULL, NULL, NULL, "main", "vs_5_0", 0, 0, &vsb, &err);
+        if (err) { err->lpVtbl->Release(err); err = NULL; }
+
+        const char* ps_srcs[5] = { pp_ps_blit_src, pp_ps_easu_src, pp_ps_rcas_src, pp_ps_fg_src, pp_ps_fxaa_src };
+        ID3D12PipelineState** ps_outs[5] = { &s_d3d.pp_pso_blit, &s_d3d.pp_pso_fsr_easu,
+                                             &s_d3d.pp_pso_fsr_rcas, &s_d3d.pp_pso_fg_interp,
+                                             &s_d3d.pp_pso_fxaa };
+        for (int k = 0; k < 5 && vsb && s_d3d.pp_root_sig; k++) {
+            psb = NULL;
+            if (SUCCEEDED(D3DCompile(ps_srcs[k], strlen(ps_srcs[k]), NULL, NULL, NULL, "main", "ps_5_0", 0, 0, &psb, &err)) && psb) {
+                D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
+                pd.pRootSignature = s_d3d.pp_root_sig;
+                pd.VS.pShaderBytecode = vsb->lpVtbl->GetBufferPointer(vsb);
+                pd.VS.BytecodeLength  = vsb->lpVtbl->GetBufferSize(vsb);
+                pd.PS.pShaderBytecode = psb->lpVtbl->GetBufferPointer(psb);
+                pd.PS.BytecodeLength  = psb->lpVtbl->GetBufferSize(psb);
+                pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                pd.SampleMask = UINT_MAX;
+                pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+                pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+                pd.NumRenderTargets = 1;
+                pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+                pd.SampleDesc.Count = 1;
+                s_d3d.device->lpVtbl->CreateGraphicsPipelineState(s_d3d.device, &pd,
+                    &IID_ID3D12PipelineState, (void**)ps_outs[k]);
+                psb->lpVtbl->Release(psb);
+            } else if (err) {
+                fprintf(stderr, "[PP] PS #%d compile error: %s\n", k,
+                        (const char*)err->lpVtbl->GetBufferPointer(err));
+            }
+            if (err) { err->lpVtbl->Release(err); err = NULL; }
+        }
+        if (vsb) vsb->lpVtbl->Release(vsb);
+
+        /* Allocate pp_scene_rt (int_w x int_h), pp_fsr_mid & pp_fg_hist[2] (out_w x out_h) */
+        D3D12_DESCRIPTOR_HEAP_DESC rh_d = {0};
+        rh_d.NumDescriptors = 4; rh_d.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        s_d3d.device->lpVtbl->CreateDescriptorHeap(s_d3d.device, &rh_d,
+            &IID_ID3D12DescriptorHeap, (void**)&s_d3d.pp_rtv_heap);
+
+        D3D12_DESCRIPTOR_HEAP_DESC sh_d = {0};
+        sh_d.NumDescriptors = 8; sh_d.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        sh_d.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        s_d3d.device->lpVtbl->CreateDescriptorHeap(s_d3d.device, &sh_d,
+            &IID_ID3D12DescriptorHeap, (void**)&s_d3d.pp_srv_heap);
+
+        D3D12_HEAP_PROPERTIES hd = {0}; hd.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_CLEAR_VALUE cv = {0}; cv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        D3D12_RESOURCE_DESC td = {0};
+        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        td.DepthOrArraySize = 1; td.MipLevels = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1;
+        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+        td.Width = s_d3d.int_w; td.Height = s_d3d.int_h;
+        s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hd, D3D12_HEAP_FLAG_NONE, &td,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, &cv, &IID_ID3D12Resource, (void**)&s_d3d.pp_scene_rt);
+        td.Width = s_d3d.out_w; td.Height = s_d3d.out_h;
+        s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hd, D3D12_HEAP_FLAG_NONE, &td,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &cv, &IID_ID3D12Resource, (void**)&s_d3d.pp_fsr_mid);
+        s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hd, D3D12_HEAP_FLAG_NONE, &td,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &cv, &IID_ID3D12Resource, (void**)&s_d3d.pp_fg_hist[0]);
+        s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hd, D3D12_HEAP_FLAG_NONE, &td,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &cv, &IID_ID3D12Resource, (void**)&s_d3d.pp_fg_hist[1]);
+
+        if (s_d3d.pp_rtv_heap && s_d3d.pp_srv_heap && s_d3d.pp_scene_rt && s_d3d.pp_fsr_mid &&
+            s_d3d.pp_fg_hist[0] && s_d3d.pp_fg_hist[1] && s_d3d.pp_pso_blit &&
+            s_d3d.pp_pso_fsr_easu && s_d3d.pp_pso_fsr_rcas && s_d3d.pp_pso_fg_interp && s_d3d.pp_pso_fxaa) {
+            D3D12_CPU_DESCRIPTOR_HANDLE r0, s0;
+            s_d3d.pp_rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.pp_rtv_heap, &r0);
+            s_d3d.pp_srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.pp_srv_heap, &s0);
+            ID3D12Resource* rts[4] = { s_d3d.pp_scene_rt, s_d3d.pp_fsr_mid, s_d3d.pp_fg_hist[0], s_d3d.pp_fg_hist[1] };
+            for (int k = 0; k < 4; k++) {
+                D3D12_CPU_DESCRIPTOR_HANDLE rh = { r0.ptr + (SIZE_T)k * s_d3d.rtv_descriptor_size };
+                s_d3d.device->lpVtbl->CreateRenderTargetView(s_d3d.device, rts[k], NULL, rh);
+            }
+            /* SRV layout:
+             *  [0]=pp_scene_rt, [1]=pp_fsr_mid,
+             *  [2]=fg0, [3]=fg1  (pair when prev=0, curr=1)
+             *  [4]=fg1, [5]=fg0  (pair when prev=1, curr=0) */
+            ID3D12Resource* srvs[6] = { s_d3d.pp_scene_rt, s_d3d.pp_fsr_mid,
+                                        s_d3d.pp_fg_hist[0], s_d3d.pp_fg_hist[1],
+                                        s_d3d.pp_fg_hist[1], s_d3d.pp_fg_hist[0] };
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd = {0};
+            sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sd.Texture2D.MipLevels = 1;
+            for (int k = 0; k < 6; k++) {
+                D3D12_CPU_DESCRIPTOR_HANDLE sh = { s0.ptr + (SIZE_T)k * s_d3d.srv_inc };
+                s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, srvs[k], &sd, sh);
+            }
+            s_d3d.pp_ready = 1;
+            printf("[D3D12] Post-processing ready (ResScale=%.1fx, FSR 1.0 EASU+RCAS, GPU FrameGen 2x)\n",
+                   (double)s_d3d.res_scale);
+        }
+    }
+
     printf("[D3D12] Initialization complete (%ux%u, %u buffers, pipeline=%s)\n",
            width, height, FRAME_COUNT,
            s_d3d.pipeline_ready ? "ready" : "NOT ready");
@@ -2112,7 +2605,9 @@ static void dump_backbuffer_bmp(void)
 {
     if (!s_d3d.readback_buf) return;
     void* mapped = NULL;
-    D3D12_RANGE rr = {0, (SIZE_T)s_d3d.readback_pitch * s_d3d.height};
+    u32 w = s_d3d.out_w ? s_d3d.out_w : s_d3d.width;
+    u32 h = s_d3d.out_h ? s_d3d.out_h : s_d3d.height;
+    D3D12_RANGE rr = {0, (SIZE_T)s_d3d.readback_pitch * h};
     if (FAILED(s_d3d.readback_buf->lpVtbl->Map(s_d3d.readback_buf, 0, &rr, &mapped)) || !mapped)
         return;
 
@@ -2123,7 +2618,6 @@ static void dump_backbuffer_bmp(void)
              dir ? dir : "", dir ? "/" : "", s_dump_name ? s_dump_name : "frame", idx++);
     FILE* f = fopen(path, "wb");
     if (f) {
-        u32 w = s_d3d.width, h = s_d3d.height;
         u32 padded = (w * 3 + 3) & ~3u;
         u32 imgsz  = padded * h;
         u32 filesz = 54 + imgsz;
@@ -4360,6 +4854,13 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
     if (!off || !s_d3d.rt_rtv_heap || !s_d3d.srv_heap) return -1;
     if (!w) w = s_d3d.width;
     if (!h) h = s_d3d.height;
+    /* Internal Resolution Scale: scale 3D offscreen render targets */
+    if (s_d3d.res_scale > 1.01f) {
+        w = (u32)(w * s_d3d.res_scale + 0.5f);
+        h = (u32)(h * s_d3d.res_scale + 0.5f);
+        if (w > 4096u) w = 4096u;
+        if (h > 4096u) h = 4096u;
+    }
     DXGI_FORMAT want_fmt = rsx_surface_dxgi(rsx_fmt);
     /* RT_FORCE_RGBA8=1: allocate every offscreen target as R8G8B8A8 rather than
      * its native format. A title whose final composite reads a half-float
@@ -4429,7 +4930,7 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
                   (want_fmt == DXGI_FORMAT_R32_FLOAT) ? 4u : 4u;
         u32 pitch = (w * bpp + 255) & ~255u;
         u32 src = cellGcmResolveOffset(off);
-        if (vm_base && src != 0xFFFFFFFFu) {
+        if (s_d3d.res_scale <= 1.01f && vm_base && src != 0xFFFFFFFFu) {
             D3D12_HEAP_PROPERTIES hu = {0}; hu.Type = D3D12_HEAP_TYPE_UPLOAD;
             D3D12_RESOURCE_DESC bd = {0};
             bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -4998,12 +5499,14 @@ static void render_frame(void)
 
     /* Lazily create the readback buffer the first time a dump is requested. */
     if (s_d3d.dump_frames_left > 0 && !s_d3d.readback_buf) {
-        s_d3d.readback_pitch = (s_d3d.width * 4 + 255) & ~255u;
+        u32 rw = s_d3d.out_w ? s_d3d.out_w : s_d3d.width;
+        u32 rh = s_d3d.out_h ? s_d3d.out_h : s_d3d.height;
+        s_d3d.readback_pitch = (rw * 4 + 255) & ~255u;
         D3D12_HEAP_PROPERTIES hp = {0};
         hp.Type = D3D12_HEAP_TYPE_READBACK;
         D3D12_RESOURCE_DESC rd = {0};
         rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rd.Width = (u64)s_d3d.readback_pitch * s_d3d.height;
+        rd.Width = (u64)s_d3d.readback_pitch * rh;
         rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
         rd.SampleDesc.Count = 1;
         rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
@@ -5499,10 +6002,14 @@ static void render_frame(void)
     barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &barrier);
 
-    /* Get RTV handle for current frame */
+    /* Get RTV handle for current frame (use pp_scene_rt at int_w x int_h when pp_ready) */
     D3D12_CPU_DESCRIPTOR_HANDLE rtv_handle;
-    s_d3d.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.rtv_heap, &rtv_handle);
-    rtv_handle.ptr += fi * s_d3d.rtv_descriptor_size;
+    if (s_d3d.pp_ready && s_d3d.pp_rtv_heap) {
+        s_d3d.pp_rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.pp_rtv_heap, &rtv_handle);
+    } else {
+        s_d3d.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.rtv_heap, &rtv_handle);
+        rtv_handle.ptr += fi * s_d3d.rtv_descriptor_size;
+    }
 
     /* Get DSV handle (single depth buffer shared across frames) */
     D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle;
@@ -5732,7 +6239,9 @@ static void render_frame(void)
                     D3D12_CPU_DESCRIPTOR_HANDLE rh[4];
                     UINT nrt = 1;
                     rh[0] = rtv_handle;
-                    D3D12_VIEWPORT vp = {0, 0, (float)s_d3d.width, (float)s_d3d.height, 0.0f, 1.0f};
+                    D3D12_VIEWPORT vp = {0, 0,
+                        (float)(s_d3d.pp_ready ? s_d3d.int_w : s_d3d.width),
+                        (float)(s_d3d.pp_ready ? s_d3d.int_h : s_d3d.height), 0.0f, 1.0f};
                     if (want >= 0) {
                         off_rt_transition(want, D3D12_RESOURCE_STATE_RENDER_TARGET);
                         rh[0] = off_rt_rtv(want);
@@ -5845,16 +6354,17 @@ static void render_frame(void)
                 /* Per-draw viewport: the guest rect when sane, else the
                  * full target. Scissor tracks the same rect. */
                 {
-                    float tw = (cur_rt >= 0) ? (float)s_d3d.off_rt[cur_rt].w : (float)s_d3d.width;
-                    float th = (cur_rt >= 0) ? (float)s_d3d.off_rt[cur_rt].h : (float)s_d3d.height;
+                    float rs = (s_d3d.res_scale > 0.5f) ? s_d3d.res_scale : 1.0f;
+                    float tw = (cur_rt >= 0) ? (float)s_d3d.off_rt[cur_rt].w : (float)(s_d3d.pp_ready ? s_d3d.int_w : s_d3d.width);
+                    float th = (cur_rt >= 0) ? (float)s_d3d.off_rt[cur_rt].h : (float)(s_d3d.pp_ready ? s_d3d.int_h : s_d3d.height);
                     D3D12_VIEWPORT dvp = {0, 0, tw, th, 0.0f, 1.0f};
                     if (dr->vp_w >= 2 && dr->vp_h >= 2 &&
-                        (float)(dr->vp_x + dr->vp_w) <= tw + 0.5f &&
-                        (float)(dr->vp_y + dr->vp_h) <= th + 0.5f) {
-                        dvp.TopLeftX = (float)dr->vp_x;
-                        dvp.TopLeftY = (float)dr->vp_y;
-                        dvp.Width    = (float)dr->vp_w;
-                        dvp.Height   = (float)dr->vp_h;
+                        (float)(dr->vp_x + dr->vp_w) * rs <= tw + 2.0f &&
+                        (float)(dr->vp_y + dr->vp_h) * rs <= th + 2.0f) {
+                        dvp.TopLeftX = (float)dr->vp_x * rs;
+                        dvp.TopLeftY = (float)dr->vp_y * rs;
+                        dvp.Width    = (float)dr->vp_w * rs;
+                        dvp.Height   = (float)dr->vp_h * rs;
                     }
                     D3D12_RECT dsc = {(LONG)dvp.TopLeftX, (LONG)dvp.TopLeftY,
                                       (LONG)(dvp.TopLeftX + dvp.Width),
@@ -6164,6 +6674,216 @@ static void render_frame(void)
       if (mind > 0 && s_dbg_last_draws < (u32)mind) goto skip_dump_consider; }
     if (s_present_this_frame && s_d3d.dump_skip_left > 0 && s_d3d.dump_frames_left > 0) s_d3d.dump_skip_left--;
 skip_dump_consider: ;
+    int fg_did_gen = 0;
+    if (s_d3d.pp_ready && s_present_this_frame) {
+        int cur_fg = s_d3d.fg_cur;
+        int prev_fg = cur_fg ^ 1;
+        ID3D12Resource* dst_fg = s_d3d.pp_fg_hist[cur_fg];
+        D3D12_CPU_DESCRIPTOR_HANDLE pp_r0;
+        D3D12_GPU_DESCRIPTOR_HANDLE pp_g0;
+        s_d3d.pp_rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.pp_rtv_heap, &pp_r0);
+        s_d3d.pp_srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.pp_srv_heap, &pp_g0);
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv_fsr_mid = { pp_r0.ptr + 1u * s_d3d.rtv_descriptor_size };
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv_fg_cur  = { pp_r0.ptr + (2u + (u32)cur_fg) * s_d3d.rtv_descriptor_size };
+        D3D12_GPU_DESCRIPTOR_HANDLE srv_scene   = pp_g0;
+        D3D12_GPU_DESCRIPTOR_HANDLE srv_fsr_mid = { pp_g0.ptr + 1u * s_d3d.srv_inc };
+        D3D12_GPU_DESCRIPTOR_HANDLE srv_fg_cur  = { pp_g0.ptr + (2u + (u32)cur_fg) * s_d3d.srv_inc };
+        D3D12_GPU_DESCRIPTOR_HANDLE srv_fg_pair = { pp_g0.ptr + (prev_fg == 0 ? 2u : 4u) * s_d3d.srv_inc };
+
+        D3D12_VIEWPORT pvp = { 0, 0, (float)s_d3d.out_w, (float)s_d3d.out_h, 0.0f, 1.0f };
+        D3D12_RECT     psc = { 0, 0, (LONG)s_d3d.out_w, (LONG)s_d3d.out_h };
+        float rcas_sharp = (float)((s_settings_fsr_sharpness >= 0 && s_settings_fsr_sharpness <= 10)
+                                   ? s_settings_fsr_sharpness : 8) * 0.10f;
+        float pp_consts[8] = { (float)s_d3d.int_w, (float)s_d3d.int_h,
+                               (float)s_d3d.out_w, (float)s_d3d.out_h,
+                               rcas_sharp, 0.5f, 0.0f, 0.0f };
+
+        /* Transition pp_scene_rt: RENDER_TARGET -> PIXEL_SHADER_RESOURCE */
+        D3D12_RESOURCE_BARRIER pb = {0};
+        pb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        pb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        pb.Transition.pResource = s_d3d.pp_scene_rt;
+        pb.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        pb.Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &pb);
+
+        ID3D12DescriptorHeap* pp_heaps[] = { s_d3d.pp_srv_heap };
+        s_d3d.cmd_list->lpVtbl->SetGraphicsRootSignature(s_d3d.cmd_list, s_d3d.pp_root_sig);
+        s_d3d.cmd_list->lpVtbl->SetDescriptorHeaps(s_d3d.cmd_list, 1, pp_heaps);
+        s_d3d.cmd_list->lpVtbl->IASetPrimitiveTopology(s_d3d.cmd_list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        s_d3d.cmd_list->lpVtbl->RSSetViewports(s_d3d.cmd_list, 1, &pvp);
+        s_d3d.cmd_list->lpVtbl->RSSetScissorRects(s_d3d.cmd_list, 1, &psc);
+        s_d3d.cmd_list->lpVtbl->SetGraphicsRoot32BitConstants(s_d3d.cmd_list, 0, 8, pp_consts, 0);
+
+        if (s_settings_fsr_mode && s_settings_fxaa_mode) {
+            /* Pass 1: AMD FSR 1.0 EASU (pp_scene_rt -> pp_fg_hist[cur_fg]) */
+            pb.Transition.pResource = dst_fg;
+            pb.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            pb.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &pb);
+            s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, 1, &rtv_fg_cur, FALSE, NULL);
+            s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list, s_d3d.pp_pso_fsr_easu);
+            s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, srv_scene);
+            s_d3d.cmd_list->lpVtbl->DrawInstanced(s_d3d.cmd_list, 3, 1, 0, 0);
+            pb.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            pb.Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &pb);
+
+            /* Pass 2: FXAA 3.11 (pp_fg_hist[cur_fg] -> pp_fsr_mid) */
+            pb.Transition.pResource = s_d3d.pp_fsr_mid;
+            pb.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            pb.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &pb);
+            s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, 1, &rtv_fsr_mid, FALSE, NULL);
+            s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list, s_d3d.pp_pso_fxaa);
+            s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, srv_fg_cur);
+            s_d3d.cmd_list->lpVtbl->DrawInstanced(s_d3d.cmd_list, 3, 1, 0, 0);
+            pb.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            pb.Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &pb);
+
+            /* Pass 3: AMD FSR 1.0 RCAS (pp_fsr_mid -> pp_fg_hist[cur_fg]) */
+            pb.Transition.pResource = dst_fg;
+            pb.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            pb.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &pb);
+            s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, 1, &rtv_fg_cur, FALSE, NULL);
+            s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list, s_d3d.pp_pso_fsr_rcas);
+            s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, srv_fsr_mid);
+            s_d3d.cmd_list->lpVtbl->DrawInstanced(s_d3d.cmd_list, 3, 1, 0, 0);
+            pb.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            pb.Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &pb);
+        } else if (s_settings_fsr_mode) {
+            /* Pass 1: AMD FSR 1.0 EASU (pp_scene_rt -> pp_fsr_mid) */
+            pb.Transition.pResource = s_d3d.pp_fsr_mid;
+            pb.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            pb.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &pb);
+            s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, 1, &rtv_fsr_mid, FALSE, NULL);
+            s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list, s_d3d.pp_pso_fsr_easu);
+            s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, srv_scene);
+            s_d3d.cmd_list->lpVtbl->DrawInstanced(s_d3d.cmd_list, 3, 1, 0, 0);
+            pb.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            pb.Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &pb);
+
+            /* Pass 2: AMD FSR 1.0 RCAS (pp_fsr_mid -> pp_fg_hist[cur_fg]) */
+            pb.Transition.pResource = dst_fg;
+            pb.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            pb.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &pb);
+            s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, 1, &rtv_fg_cur, FALSE, NULL);
+            s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list, s_d3d.pp_pso_fsr_rcas);
+            s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, srv_fsr_mid);
+            s_d3d.cmd_list->lpVtbl->DrawInstanced(s_d3d.cmd_list, 3, 1, 0, 0);
+            pb.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            pb.Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &pb);
+        } else if (s_settings_fxaa_mode) {
+            /* Pass 1: Blit (pp_scene_rt -> pp_fsr_mid) */
+            pb.Transition.pResource = s_d3d.pp_fsr_mid;
+            pb.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            pb.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &pb);
+            s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, 1, &rtv_fsr_mid, FALSE, NULL);
+            s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list, s_d3d.pp_pso_blit);
+            s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, srv_scene);
+            s_d3d.cmd_list->lpVtbl->DrawInstanced(s_d3d.cmd_list, 3, 1, 0, 0);
+            pb.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            pb.Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &pb);
+
+            /* Pass 2: FXAA 3.11 (pp_fsr_mid -> pp_fg_hist[cur_fg]) */
+            pb.Transition.pResource = dst_fg;
+            pb.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            pb.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &pb);
+            s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, 1, &rtv_fg_cur, FALSE, NULL);
+            s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list, s_d3d.pp_pso_fxaa);
+            s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, srv_fsr_mid);
+            s_d3d.cmd_list->lpVtbl->DrawInstanced(s_d3d.cmd_list, 3, 1, 0, 0);
+            pb.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            pb.Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &pb);
+        } else {
+            /* Clean bilinear blit (pp_scene_rt -> pp_fg_hist[cur_fg]) */
+            pb.Transition.pResource = dst_fg;
+            pb.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            pb.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &pb);
+            s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, 1, &rtv_fg_cur, FALSE, NULL);
+            s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list, s_d3d.pp_pso_blit);
+            s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, srv_scene);
+            s_d3d.cmd_list->lpVtbl->DrawInstanced(s_d3d.cmd_list, 3, 1, 0, 0);
+            pb.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            pb.Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &pb);
+        }
+
+        /* Restore pp_scene_rt -> RENDER_TARGET for next frame */
+        pb.Transition.pResource = s_d3d.pp_scene_rt;
+        pb.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        pb.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &pb);
+
+        /* Built-in GPU Optical-Flow Frame Generation 2x */
+        if (s_settings_frame_gen && s_d3d.fg_has_prev && !(s_d3d.dump_frames_left > 0 && s_d3d.dump_skip_left == 0)) {
+            D3D12_CPU_DESCRIPTOR_HANDLE bb_rtv;
+            s_d3d.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.rtv_heap, &bb_rtv);
+            bb_rtv.ptr += fi * s_d3d.rtv_descriptor_size;
+            s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, 1, &bb_rtv, FALSE, NULL);
+            s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list, s_d3d.pp_pso_fg_interp);
+            s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, srv_fg_pair);
+            s_d3d.cmd_list->lpVtbl->DrawInstanced(s_d3d.cmd_list, 3, 1, 0, 0);
+
+            /* Present generated intermediate frame N-0.5 */
+            pb.Transition.pResource = s_d3d.render_targets[fi];
+            pb.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            pb.Transition.StateAfter  = D3D12_RESOURCE_STATE_PRESENT;
+            s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &pb);
+            s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
+            ID3D12CommandList* fg_cls[] = { (ID3D12CommandList*)s_d3d.cmd_list };
+            s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, fg_cls);
+            s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 0, 0);
+            move_to_next_frame();
+
+            /* Re-open command list on next swapchain backbuffer for real frame N */
+            fi = s_d3d.frame_index;
+            s_d3d.cmd_allocators[fi]->lpVtbl->Reset(s_d3d.cmd_allocators[fi]);
+            s_d3d.cmd_list->lpVtbl->Reset(s_d3d.cmd_list, s_d3d.cmd_allocators[fi], NULL);
+            barrier.Transition.pResource = s_d3d.render_targets[fi];
+            pb.Transition.pResource = s_d3d.render_targets[fi];
+            pb.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+            pb.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &pb);
+            fg_did_gen = 1;
+        }
+
+        /* Copy real frame N (pp_fg_hist[cur_fg]) -> swapchain render_targets[fi] */
+        D3D12_RESOURCE_BARRIER cb2[2]; memset(cb2, 0, sizeof(cb2));
+        cb2[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        cb2[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        cb2[0].Transition.pResource   = s_d3d.render_targets[fi];
+        cb2[0].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        cb2[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
+        cb2[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        cb2[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        cb2[1].Transition.pResource   = dst_fg;
+        cb2[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        cb2[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 2, cb2);
+        s_d3d.cmd_list->lpVtbl->CopyResource(s_d3d.cmd_list, s_d3d.render_targets[fi], dst_fg);
+        cb2[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        cb2[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        cb2[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        cb2[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 2, cb2);
+
+        s_d3d.fg_cur ^= 1;
+        s_d3d.fg_has_prev = 1;
+    }
+
     guest_fb_present(fi);
     video_overlay_present(fi);
     composite_present(fi);
@@ -6193,8 +6913,8 @@ skip_dump_consider: ;
         dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         dst.PlacedFootprint.Offset = 0;
         dst.PlacedFootprint.Footprint.Format   = DXGI_FORMAT_R8G8B8A8_UNORM;
-        dst.PlacedFootprint.Footprint.Width    = s_d3d.width;
-        dst.PlacedFootprint.Footprint.Height   = s_d3d.height;
+        dst.PlacedFootprint.Footprint.Width    = s_d3d.out_w ? s_d3d.out_w : s_d3d.width;
+        dst.PlacedFootprint.Footprint.Height   = s_d3d.out_h ? s_d3d.out_h : s_d3d.height;
         dst.PlacedFootprint.Footprint.Depth    = 1;
         dst.PlacedFootprint.Footprint.RowPitch = s_d3d.readback_pitch;
         src.pResource = s_d3d.render_targets[fi];
@@ -6390,17 +7110,20 @@ skip_dump_consider: ;
         s_d3d.frame_count++;
         static ULONGLONG s_tt0 = 0;
         static u64 s_tframes = 0;
-        s_tframes++;
+        s_tframes += fg_did_gen ? 2u : 1u;
         ULONGLONG tnow = GetTickCount64();
         if (s_tt0 == 0) s_tt0 = tnow;
         if (tnow - s_tt0 >= 1000 && s_d3d.hwnd) {
             extern char g_rsx_title_base[128];
             if (s_settings_show_fps) {
                 char tb[256];
-                snprintf(tb, sizeof(tb), "%s | FPS: %.2f | draws: %u | %ux%u",
+                snprintf(tb, sizeof(tb), "%s | FPS: %.1f%s%s%s | draws: %u | %ux%u (%.1fx)",
                          g_rsx_title_base,
                          s_tframes * 1000.0 / (double)(tnow - s_tt0),
-                         s_dbg_last_draws, s_d3d.width, s_d3d.height);
+                         s_settings_frame_gen ? " [FG 2x]" : "",
+                         s_settings_fsr_mode  ? " [FSR]"   : "",
+                         s_settings_fxaa_mode ? " [FXAA]"  : "",
+                         s_dbg_last_draws, s_d3d.out_w, s_d3d.out_h, (double)s_d3d.res_scale);
                 SetWindowTextA(s_d3d.hwnd, tb);
             }
             s_tframes = 0;

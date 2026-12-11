@@ -356,6 +356,17 @@ static int   s_vk_cfg_fullscreen   = 0;
 static int   s_vk_cfg_show_fps     = 1;
 static int   s_vk_cfg_res_idx      = 0;
 static int   s_vk_cfg_fps_idx      = 0;
+static int   s_vk_cfg_res_scale    = 0;
+static int   s_vk_cfg_aniso_level  = 0;
+static int   s_vk_cfg_fxaa_mode    = 0;
+static int   s_vk_cfg_fsr_mode     = 0;
+static int   s_vk_cfg_fsr_sharpness= 8;
+static int   s_vk_cfg_frame_gen    = 0;
+static int   s_vk_cfg_gpu_idx      = 0;
+#define KRBW_VK_MAX_GPUS 8
+static char        s_vk_gpu_buf[KRBW_VK_MAX_GPUS][128];
+static const char* s_vk_gpu_ptrs[KRBW_VK_MAX_GPUS] = { "Auto (High Performance)" };
+static int         s_vk_gpu_count = 1;
 static HWND  s_vk_set_hwnd         = NULL;
 static HWND  s_vk_cmb_ren          = NULL;
 static HWND  s_vk_chk_sc           = NULL;
@@ -426,6 +437,20 @@ static void vk_settings_load(void)
             if (val >= 0 && val < 4) s_vk_cfg_res_idx = val;
         } else if (sscanf(line, "fps_limit = %d", &val) == 1 || sscanf(line, "fps_limit=%d", &val) == 1) {
             for (int i = 0; i < 3; i++) if (s_vk_fps_presets[i] == val) { s_vk_cfg_fps_idx = i; break; }
+        } else if (sscanf(line, "res_scale = %d", &val) == 1 || sscanf(line, "res_scale=%d", &val) == 1) {
+            if (val >= 0 && val < 4) s_vk_cfg_res_scale = val;
+        } else if (sscanf(line, "aniso_level = %d", &val) == 1 || sscanf(line, "aniso_level=%d", &val) == 1) {
+            if (val >= 0 && val < 5) s_vk_cfg_aniso_level = val;
+        } else if (sscanf(line, "fxaa_mode = %d", &val) == 1 || sscanf(line, "fxaa_mode=%d", &val) == 1) {
+            s_vk_cfg_fxaa_mode = val ? 1 : 0;
+        } else if (sscanf(line, "fsr_mode = %d", &val) == 1 || sscanf(line, "fsr_mode=%d", &val) == 1) {
+            s_vk_cfg_fsr_mode = val ? 1 : 0;
+        } else if (sscanf(line, "fsr_sharpness = %d", &val) == 1 || sscanf(line, "fsr_sharpness=%d", &val) == 1) {
+            if (val >= 0 && val <= 10) s_vk_cfg_fsr_sharpness = val;
+        } else if (sscanf(line, "frame_gen = %d", &val) == 1 || sscanf(line, "frame_gen=%d", &val) == 1) {
+            s_vk_cfg_frame_gen = val ? 1 : 0;
+        } else if (sscanf(line, "gpu_idx = %d", &val) == 1 || sscanf(line, "gpu_idx=%d", &val) == 1) {
+            if (val >= 0 && val < KRBW_VK_MAX_GPUS) s_vk_cfg_gpu_idx = val;
         }
     }
     fclose(f);
@@ -437,13 +462,20 @@ static void vk_settings_save(void)
     FILE* f = fopen(KRBW_SETTINGS_FILE, "w");
     if (!f) return;
     fprintf(f, "[graphics]\n");
-    fprintf(f, "renderer=%s\n",     s_vk_cfg_renderer ? "vulkan" : "d3d12");
-    fprintf(f, "shader_cache=%d\n", s_vk_cfg_shader_cache ? 1 : 0);
-    fprintf(f, "vsync=%d\n",        s_vk_cfg_vsync        ? 1 : 0);
-    fprintf(f, "fullscreen=%d\n",   s_vk_cfg_fullscreen   ? 1 : 0);
-    fprintf(f, "resolution=%d\n",   s_vk_cfg_res_idx);
-    fprintf(f, "fps_limit=%d\n",    rsx_vulkan_win32_get_fps_limit());
-    fprintf(f, "show_fps=%d\n",     s_vk_cfg_show_fps     ? 1 : 0);
+    fprintf(f, "renderer=%s\n",       s_vk_cfg_renderer ? "vulkan" : "d3d12");
+    fprintf(f, "shader_cache=%d\n",   s_vk_cfg_shader_cache ? 1 : 0);
+    fprintf(f, "vsync=%d\n",          s_vk_cfg_vsync        ? 1 : 0);
+    fprintf(f, "fullscreen=%d\n",     s_vk_cfg_fullscreen   ? 1 : 0);
+    fprintf(f, "resolution=%d\n",     s_vk_cfg_res_idx);
+    fprintf(f, "fps_limit=%d\n",      rsx_vulkan_win32_get_fps_limit());
+    fprintf(f, "show_fps=%d\n",       s_vk_cfg_show_fps     ? 1 : 0);
+    fprintf(f, "res_scale=%d\n",      s_vk_cfg_res_scale);
+    fprintf(f, "aniso_level=%d\n",    s_vk_cfg_aniso_level);
+    fprintf(f, "fxaa_mode=%d\n",      s_vk_cfg_fxaa_mode    ? 1 : 0);
+    fprintf(f, "fsr_mode=%d\n",       s_vk_cfg_fsr_mode     ? 1 : 0);
+    fprintf(f, "fsr_sharpness=%d\n",  s_vk_cfg_fsr_sharpness);
+    fprintf(f, "frame_gen=%d\n",      s_vk_cfg_frame_gen    ? 1 : 0);
+    fprintf(f, "gpu_idx=%d\n",        s_vk_cfg_gpu_idx);
     cellPad_save_config_section(f);
     fclose(f);
 }
@@ -667,6 +699,15 @@ static void vk_settings_toggle(HWND parent)
     host.p_show_fps           = &s_vk_cfg_show_fps;
     host.p_res_idx            = &s_vk_cfg_res_idx;
     host.p_fps_idx            = &s_vk_cfg_fps_idx;
+    host.p_res_scale          = &s_vk_cfg_res_scale;
+    host.p_aniso_level        = &s_vk_cfg_aniso_level;
+    host.p_fxaa_mode          = &s_vk_cfg_fxaa_mode;
+    host.p_fsr_mode           = &s_vk_cfg_fsr_mode;
+    host.p_fsr_sharpness      = &s_vk_cfg_fsr_sharpness;
+    host.p_frame_gen          = &s_vk_cfg_frame_gen;
+    host.p_gpu_idx            = &s_vk_cfg_gpu_idx;
+    host.gpu_names            = s_vk_gpu_ptrs;
+    host.gpu_count            = s_vk_gpu_count;
     host.active_renderer      = 1;
     host.on_save              = vk_settings_save;
     host.on_apply_window_mode = vk_apply_window_mode;
@@ -2706,17 +2747,34 @@ int rsx_vulkan_win32_init(u32 width, u32 height, const char* title)
     wsci.hinstance = hInst; wsci.hwnd = s_vk.hwnd;
     if (pvkCreateWin32SurfaceKHR(s_vk.instance, &wsci, NULL, &s_vk.surface) != VK_SUCCESS) return -1;
 
-    /* Pick best physical device (prefer discrete GPU) */
+    /* Enumerate physical devices & pick user-selected GPU or discrete GPU */
     uint32_t ndev = 0;
     pvkEnumeratePhysicalDevices(s_vk.instance, &ndev, NULL);
     if (ndev == 0) return -1;
     VkPhysicalDevice devs[16]; if (ndev > 16) ndev = 16;
     pvkEnumeratePhysicalDevices(s_vk.instance, &ndev, devs);
+    snprintf(s_vk_gpu_buf[0], sizeof(s_vk_gpu_buf[0]), "Auto (High Performance)");
+    s_vk_gpu_ptrs[0] = s_vk_gpu_buf[0];
+    s_vk_gpu_count = 1;
     s_vk.phys = devs[0];
+    int found_discrete = 0;
     for (uint32_t i = 0; i < ndev; i++) {
         VkPhysicalDeviceProperties props;
         pvkGetPhysicalDeviceProperties(devs[i], &props);
-        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { s_vk.phys = devs[i]; break; }
+        if (s_vk_gpu_count < KRBW_VK_MAX_GPUS) {
+            snprintf(s_vk_gpu_buf[s_vk_gpu_count], sizeof(s_vk_gpu_buf[0]), "%s", props.deviceName);
+            s_vk_gpu_ptrs[s_vk_gpu_count] = s_vk_gpu_buf[s_vk_gpu_count];
+            s_vk_gpu_count++;
+        }
+        if (!found_discrete && props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+            s_vk.phys = devs[i];
+            found_discrete = 1;
+        }
+    }
+    if (s_vk_cfg_gpu_idx > 0 && (uint32_t)(s_vk_cfg_gpu_idx - 1) < ndev) {
+        s_vk.phys = devs[s_vk_cfg_gpu_idx - 1];
+    } else if (s_vk_cfg_gpu_idx < 0 || s_vk_cfg_gpu_idx >= s_vk_gpu_count) {
+        s_vk_cfg_gpu_idx = 0;
     }
     VkPhysicalDeviceProperties pprops;
     pvkGetPhysicalDeviceProperties(s_vk.phys, &pprops);
@@ -2743,6 +2801,7 @@ int rsx_vulkan_win32_init(u32 width, u32 height, const char* title)
     VkPhysicalDeviceFeatures feats = {0};
     VkPhysicalDeviceFeatures avail_feats = {0};
     pvkGetPhysicalDeviceFeatures(s_vk.phys, &avail_feats);
+    feats.features[19] = avail_feats.features[19]; /* samplerAnisotropy */
     feats.features[22] = avail_feats.features[22]; /* textureCompressionBC */
     VkDeviceCreateInfo dci = {0};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -2779,8 +2838,17 @@ int rsx_vulkan_win32_init(u32 width, u32 height, const char* title)
     sci.magFilter = VK_FILTER_LINEAR; sci.minFilter = VK_FILTER_LINEAR;
     sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
     sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    if (s_vk_cfg_aniso_level > 0 && s_vk_cfg_aniso_level <= 4 && avail_feats.features[19]) {
+        sci.anisotropyEnable = VK_TRUE;
+        sci.maxAnisotropy = (float)(1u << s_vk_cfg_aniso_level);
+    } else {
+        sci.anisotropyEnable = VK_FALSE;
+        sci.maxAnisotropy = 1.0f;
+    }
     sci.maxLod = VK_LOD_CLAMP_NONE;
     pvkCreateSampler(s_vk.device, &sci, NULL, &s_vk.samp_linear);
+    sci.anisotropyEnable = VK_FALSE;
+    sci.maxAnisotropy = 1.0f;
     sci.magFilter = VK_FILTER_NEAREST; sci.minFilter = VK_FILTER_NEAREST;
     sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     pvkCreateSampler(s_vk.device, &sci, NULL, &s_vk.samp_point);
