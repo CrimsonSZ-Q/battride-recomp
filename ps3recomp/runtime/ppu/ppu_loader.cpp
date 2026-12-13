@@ -1564,9 +1564,11 @@ static inline void ppu_null_read_report(uint32_t a, int width, void* ra)
     fflush(stderr);
 }
 
-/* ppu_recomp.h's inline loads (vm_read*_inl) skip the out-of-line accessors'
- * probes, so they run only while no read diagnostic is armed. */
+/* ppu_recomp.h's inline loads (vm_read*_inl) and stores (vm_write*_inl) skip
+ * the out-of-line accessors' probes, so they run only while no matching
+ * diagnostic is armed. */
 extern "C" int vm_inline_ok = 0;
+extern "C" int vm_write_inline_ok = 0;
 static struct VmInlineInit {
     VmInlineInit() {
         static const char* const vars[] = {
@@ -1575,6 +1577,12 @@ static struct VmInlineInit {
         int d = 0;
         for (int i = 0; vars[i]; i++) if (getenv(vars[i])) d = 1;
         vm_inline_ok = !d;
+
+        static const char* const wvars[] = {
+            "PPU_WWATCH", "PPU_WVAL", "PT", "PPU_SYNC_WATCH", 0 };
+        int dw = 0;
+        for (int i = 0; wvars[i]; i++) if (getenv(wvars[i])) dw = 1;
+        vm_write_inline_ok = !dw;
     }
 } s_vm_inline_init;
 
@@ -2450,6 +2458,33 @@ extern "C" void ps3_indirect_call_to(ppu_context* ctx, uint32_t target)
 
 extern "C" void ps3_indirect_call(ppu_context* ctx)
 {
+    static int s_icall_fast = -1;
+    if (__builtin_expect(s_icall_fast < 0, 0)) {
+        static const char* const dbg_vars[] = {
+            "PPU_CSCHECK", "PS3_ICALL_GATE", "BCTRL_RING", "PS3_BREADCRUMB",
+            "PPU_TOCWATCH", "PS3_CALLTRACE", "FLOW_FORCE_RTCFG",
+            "SPURS_TRACE", "PS3_PRX_CALLTRACE", "PPU_TOCFIX", 0
+        };
+        int any = 0;
+        for (int i = 0; dbg_vars[i]; i++) if (getenv(dbg_vars[i])) any = 1;
+        s_icall_fast = !any;
+    }
+    if (__builtin_expect(s_icall_fast && !g_icall_target_set, 1)) {
+        uint32_t addr = (uint32_t)ctx->ctr;
+        ppu_fn fn = ppu_lookup(addr);
+        if (__builtin_expect(fn != NULL && g_dispatch_depth <= 4000, 1)) {
+            g_active_ctx = ctx;
+            g_dispatch_depth++;
+            fn(ctx);
+            while (__builtin_expect(g_trampoline_fn != NULL, 0)) {
+                void (*tf)(void*) = g_trampoline_fn;
+                g_trampoline_fn = NULL;
+                tf(ctx);
+            }
+            g_dispatch_depth--;
+            return;
+        }
+    }
     static int on = -1;
     if (on < 0) on = getenv("PPU_CSCHECK") ? 1 : 0;
     { static int hg = -1; if (hg < 0) hg = getenv("PS3_ICALL_GATE") ? 1 : 0;

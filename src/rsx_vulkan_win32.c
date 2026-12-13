@@ -362,6 +362,7 @@ static int   s_vk_cfg_fxaa_mode    = 0;
 static int   s_vk_cfg_fsr_mode     = 0;
 static int   s_vk_cfg_fsr_sharpness= 8;
 static int   s_vk_cfg_frame_gen    = 0;
+static int   s_vk_cfg_shadows      = 1;
 static int   s_vk_cfg_gpu_idx      = 0;
 #define KRBW_VK_MAX_GPUS 8
 static char        s_vk_gpu_buf[KRBW_VK_MAX_GPUS][128];
@@ -449,6 +450,8 @@ static void vk_settings_load(void)
             if (val >= 0 && val <= 10) s_vk_cfg_fsr_sharpness = val;
         } else if (sscanf(line, "frame_gen = %d", &val) == 1 || sscanf(line, "frame_gen=%d", &val) == 1) {
             s_vk_cfg_frame_gen = val ? 1 : 0;
+        } else if (sscanf(line, "shadows = %d", &val) == 1 || sscanf(line, "shadows=%d", &val) == 1) {
+            s_vk_cfg_shadows = val ? 1 : 0;
         } else if (sscanf(line, "gpu_idx = %d", &val) == 1 || sscanf(line, "gpu_idx=%d", &val) == 1) {
             if (val >= 0 && val < KRBW_VK_MAX_GPUS) s_vk_cfg_gpu_idx = val;
         }
@@ -475,6 +478,7 @@ static void vk_settings_save(void)
     fprintf(f, "fsr_mode=%d\n",       s_vk_cfg_fsr_mode     ? 1 : 0);
     fprintf(f, "fsr_sharpness=%d\n",  s_vk_cfg_fsr_sharpness);
     fprintf(f, "frame_gen=%d\n",      s_vk_cfg_frame_gen    ? 1 : 0);
+    fprintf(f, "shadows=%d\n",        s_vk_cfg_shadows      ? 1 : 0);
     fprintf(f, "gpu_idx=%d\n",        s_vk_cfg_gpu_idx);
     cellPad_save_config_section(f);
     fclose(f);
@@ -705,6 +709,7 @@ static void vk_settings_toggle(HWND parent)
     host.p_fsr_mode           = &s_vk_cfg_fsr_mode;
     host.p_fsr_sharpness      = &s_vk_cfg_fsr_sharpness;
     host.p_frame_gen          = &s_vk_cfg_frame_gen;
+    host.p_shadows            = &s_vk_cfg_shadows;
     host.p_gpu_idx            = &s_vk_cfg_gpu_idx;
     host.gpu_names            = s_vk_gpu_ptrs;
     host.gpu_count            = s_vk_gpu_count;

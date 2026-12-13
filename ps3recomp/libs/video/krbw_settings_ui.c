@@ -149,7 +149,7 @@ static KrbwUiState s_ui;
  * -------------------------------------------------------------------------*/
 static int ui_row_count(int tab)
 {
-    if (tab == 0) return 14;
+    if (tab == 0) return 15;
     if (tab == 1) return 3 + cellPad_get_bind_count();
     return 5;
 }
@@ -299,13 +299,21 @@ static void ui_get_row(int tab, int row,
             snprintf(desc, dsz, "Built-in 2x GPU optical-flow frame interpolation (works on RTX 3060 Ti & all DX12 GPUs). Doubles smoothness.");
             break;
         }
-        case 11:
+        case 11: {
+            int shw = (s_ui.host.p_shadows && *s_ui.host.p_shadows) ? 1 : 0;
+            snprintf(label, lsz, "Shadows");
+            snprintf(val, vsz, "%s", shw ? "On" : "Off (FPS Boost)");
+            *tag = "now"; *tag_col = COL_GREEN; *is_cyclable = 1;
+            snprintf(desc, dsz, "Render real-time character & enemy cast shadows. Turn Off for a major FPS boost in crowded battles.");
+            break;
+        }
+        case 12:
             snprintf(label, lsz, "Shader Cache");
             snprintf(val, vsz, "%s", (s_ui.host.p_shader_cache && *s_ui.host.p_shader_cache) ? "On" : "Off");
             *tag = "next start"; *tag_col = COL_GOLD; *is_cyclable = 1;
             snprintf(desc, dsz, "Pre-compile cached shaders at startup to eliminate gameplay stutter.");
             break;
-        case 12: {
+        case 13: {
             int cnt = (s_ui.host.gpu_count > 0 && s_ui.host.gpu_names) ? s_ui.host.gpu_count : 1;
             int gi = (s_ui.host.p_gpu_idx && *s_ui.host.p_gpu_idx >= 0 && *s_ui.host.p_gpu_idx < cnt) ? *s_ui.host.p_gpu_idx : 0;
             const char* gname = (s_ui.host.gpu_names && s_ui.host.gpu_names[gi]) ? s_ui.host.gpu_names[gi] : "Auto (High Performance)";
@@ -315,7 +323,7 @@ static void ui_get_row(int tab, int row,
             snprintf(desc, dsz, "Select preferred GPU adapter (useful on dual-GPU laptops). Apply via Game > Restart Game.");
             break;
         }
-        case 13: {
+        case 14: {
             int api = (s_ui.host.p_renderer && *s_ui.host.p_renderer) ? 1 : 0;
             snprintf(label, lsz, "Renderer API");
             snprintf(val, vsz, "%s", s_renderer_labels[api]);
@@ -472,20 +480,26 @@ static void ui_change_row(int delta, int activate)
             }
             break;
         case 11:
+            if (s_ui.host.p_shadows) {
+                *s_ui.host.p_shadows = !(*s_ui.host.p_shadows);
+                if (s_ui.host.on_save) s_ui.host.on_save();
+            }
+            break;
+        case 12:
             if (s_ui.host.p_shader_cache) {
                 *s_ui.host.p_shader_cache = !(*s_ui.host.p_shader_cache);
                 s_ui.restart_dirty = 1;
                 if (s_ui.host.on_save) s_ui.host.on_save();
             }
             break;
-        case 12:
+        case 13:
             if (s_ui.host.p_gpu_idx && s_ui.host.gpu_count > 1) {
                 *s_ui.host.p_gpu_idx = (*s_ui.host.p_gpu_idx + (delta ? delta : 1) + s_ui.host.gpu_count) % s_ui.host.gpu_count;
                 s_ui.restart_dirty = 1;
                 if (s_ui.host.on_save) s_ui.host.on_save();
             }
             break;
-        case 13:
+        case 14:
             if (s_ui.host.p_renderer) {
                 *s_ui.host.p_renderer = !(*s_ui.host.p_renderer);
                 s_ui.restart_dirty = (*s_ui.host.p_renderer != s_ui.host.active_renderer);

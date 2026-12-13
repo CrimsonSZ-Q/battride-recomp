@@ -115,18 +115,18 @@ if(SPU_SOURCES)
         COMPILE_DEFINITIONS SPU_USE_DISPATCH_MT
     )
     if(NOT MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2;-mavx2")
+        set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2;-mavx2;-mfma")
     endif()
 endif()
 
-# Recompiled PPU chunk flags (/bigobj, -w, no contraction)
+# Recompiled PPU chunk flags (/bigobj, -w, AVX2+FMA for hardware fmaf/fma/round)
 if(MSVC)
     set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
-        COMPILE_OPTIONS "/w;/bigobj"
+        COMPILE_OPTIONS "/w;/bigobj;/arch:AVX2"
     )
 else()
     set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
-        COMPILE_OPTIONS "-w;-ffp-contract=off"
+        COMPILE_OPTIONS "-w;-ffp-contract=off;-mavx2;-mfma"
     )
 endif()
 

@@ -483,9 +483,11 @@ static void fp_shadow_helper(Out* p, u32 unit, u32 cube_mask,
 {
     char tex[32], text[4096];
     snprintf(tex, sizeof tex, cube_mask ? "rsx_tex%u" : "rsx_tex[%u]", unit);
-    const char* cmp[] = { "0.0", "reference < depth", "reference == depth",
-        "reference <= depth", "reference > depth", "reference != depth",
-        "reference >= depth", "1.0" };
+    /* RSX NV47 texture zfunc compares (depth <op> reference), the inverse of
+     * OpenGL's (reference <op> depth): e.g. ZFUNC_LESS (1) is (depth < reference). */
+    const char* cmp[] = { "0.0", "depth < reference", "depth == reference",
+        "depth <= reference", "depth > reference", "depth != reference",
+        "depth >= reference", "1.0" };
     snprintf(text, sizeof text,
         "float _rsx_shadow_cmp%u(float reference, float depth) { return (float)(%s); }\n"
         "float4 _rsx_shadow%u(float3 coordinate) {\n"
@@ -499,9 +501,13 @@ static void fp_shadow_helper(Out* p, u32 unit, u32 cube_mask,
     }
     out_puts(p, d->unnormalized ? "    float2 uv = coordinate.xy / size;\n" :
                                      "    float2 uv = coordinate.xy;\n");
+    snprintf(text, sizeof text,
+        "    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)\n"
+        "        return (float4)_rsx_shadow_cmp%u(reference, 1.0);\n", unit);
+    out_puts(p, text);
     if (!d->linear) {
         snprintf(text, sizeof text,
-            "    float depth = %s.SampleLevel(rsx_samp[%u], uv, 0.0).r;\n"
+            "    float depth = %s.SampleLevel(rsx_samp[%u], saturate(uv), 0.0).r;\n"
             "    return (float4)_rsx_shadow_cmp%u(reference, depth);\n}\n",
             tex, unit, unit);
         out_puts(p, text);
@@ -511,7 +517,7 @@ static void fp_shadow_helper(Out* p, u32 unit, u32 cube_mask,
         "    float2 base = floor(position); float2 fraction = position - base;\n");
     for (u32 tap = 0; tap < 4; tap++) {
         snprintf(text, sizeof text,
-            "    float d%u = %s.SampleLevel(rsx_samp[%u], (base + float2(%s, %s)) / size, 0.0).r;\n"
+            "    float d%u = %s.SampleLevel(rsx_samp[%u], saturate((base + float2(%s, %s)) / size), 0.0).r;\n"
             "    float c%u = _rsx_shadow_cmp%u(reference, d%u);\n",
             tap, tex, unit, (tap & 1) ? "1.5" : "0.5", (tap & 2) ? "1.5" : "0.5", tap, unit, tap);
         out_puts(p, text);

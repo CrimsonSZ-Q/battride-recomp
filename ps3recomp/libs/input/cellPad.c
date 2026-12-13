@@ -213,7 +213,7 @@ static PadKeyBind s_keybinds[] = {
     { "kb_square",   "Square ([])",       CELL_PAD_CTRL_SQUARE,   0, 'A',       'A'       },
     { "kb_triangle", "Triangle (/\\)",    CELL_PAD_CTRL_TRIANGLE, 0, 'S',       'S'       },
     { "kb_l1",       "L1",                CELL_PAD_CTRL_L1,       0, 'Q',       'Q'       },
-    { "kb_r1",       "R1",                CELL_PAD_CTRL_R1,       0, 'W',       'W'       },
+    { "kb_r1",       "R1",                CELL_PAD_CTRL_R1,       0, 'E',       'E'       },
     { "kb_l2",       "L2",                CELL_PAD_CTRL_L2,       0, '1',       '1'       },
     { "kb_r2",       "R2",                CELL_PAD_CTRL_R2,       0, '2',       '2'       },
     { "kb_l3",       "L3 (Left Click)",   CELL_PAD_CTRL_L3,       0, '3',       '3'       },
@@ -306,6 +306,13 @@ int cellPad_get_bind_vk(int idx)
 void cellPad_set_bind_vk(int idx, int vk)
 {
     if (idx < 0 || idx >= PAD_KEYBIND_COUNT) return;
+    if (vk != 0) {
+        /* Clear any conflicting bind that was already using this key */
+        for (int i = 0; i < PAD_KEYBIND_COUNT; i++) {
+            if (i != idx && s_keybinds[i].vk == vk)
+                s_keybinds[i].vk = 0;
+        }
+    }
     s_keybinds[idx].vk = vk;
 }
 void cellPad_reset_default_binds(void)
@@ -809,9 +816,11 @@ static void pad_poll_xinput(void)
          * whose bits (0x7F) alias SELECT+START and can make the guest self-exit.
          * (via sagemono, PR #42) */
         s_host_state[i].analog_lx = pad_xinput_stick_to_u8(gp->sThumbLX, PAD_STICK_DEADZONE);
-        s_host_state[i].analog_ly = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbLY, PAD_STICK_DEADZONE));
+        { int iy = 256 - (int)pad_xinput_stick_to_u8(gp->sThumbLY, PAD_STICK_DEADZONE);
+          s_host_state[i].analog_ly = (u8)(iy > 255 ? 255 : iy); }
         s_host_state[i].analog_rx = pad_xinput_stick_to_u8(gp->sThumbRX, PAD_STICK_DEADZONE);
-        s_host_state[i].analog_ry = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbRY, PAD_STICK_DEADZONE));
+        { int iy = 256 - (int)pad_xinput_stick_to_u8(gp->sThumbRY, PAD_STICK_DEADZONE);
+          s_host_state[i].analog_ry = (u8)(iy > 255 ? 255 : iy); }
 
         /* Triggers */
         s_host_state[i].trigger_l2 = gp->bLeftTrigger;

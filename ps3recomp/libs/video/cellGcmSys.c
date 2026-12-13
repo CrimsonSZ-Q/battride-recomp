@@ -1731,10 +1731,11 @@ static int gcm_get_eq_put(void)
 
 static void gcm_rsx_process_fifo_unlocked(void)
 {
-    { static unsigned _n = 0; static unsigned long long _t0 = 0;
-      extern unsigned long long ps3_ms_now(void);
-      _n++;
-      if (getenv("GCM_RATE")) {
+    { static int _gr = -1; static unsigned _n = 0; static unsigned long long _t0 = 0;
+      if (_gr < 0) _gr = getenv("GCM_RATE") ? 1 : 0;
+      if (_gr) {
+          extern unsigned long long ps3_ms_now(void);
+          _n++;
           unsigned long long now = ps3_ms_now();
           if (_t0 == 0) _t0 = now;
           if (now - _t0 >= 2000) {
@@ -1775,7 +1776,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * once at init; if the title repoints gCellGcmCurrentContext at a buffer of
      * its own, every field below moves with it and the FIFO the runtime walks
      * stops being the one the title fills. Reported on change, not per tick. */
-    if (getenv("GCM_CTXDBG") && s_gcm_ctx_out_ea) {
+    { static int _cd = -1; if (_cd < 0) _cd = getenv("GCM_CTXDBG") ? 1 : 0;
+    if (_cd && s_gcm_ctx_out_ea) {
         static u32 last_ptr = 0xFFFFFFFFu, last_cur = 0xFFFFFFFFu;
         u32 ptr = vm_read32(s_gcm_ctx_out_ea);
         u32 cur = ptr ? vm_read32(ptr + 0x8) : 0;
@@ -1788,14 +1790,16 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     cur, ptr ? vm_read32(ptr + 0xC) : 0, s_gcm_context_ea);
             fflush(stderr);
         }
-    }
+    } }
 
     u32 start_off = s_fifo_getoff;
     /* GCM_DRAINDBG: log one drain pass in GCM_DRAINDBG_EVERY (default 60). */
     static int s_drain_every = -1;
     if (s_drain_every < 0) { const char* e = getenv("GCM_DRAINDBG_EVERY");
                              s_drain_every = (e && atoi(e) > 0) ? atoi(e) : 60; }
-    if (getenv("GCM_DRAINDBG")) {
+    static int s_drain_dbg = -1;
+    if (s_drain_dbg < 0) s_drain_dbg = getenv("GCM_DRAINDBG") ? 1 : 0;
+    if (s_drain_dbg) {
         static int n = 0;
         if (n++ % s_drain_every == 0)
             printf("[DRAIN] getoff=%08X put=%08X ref=%08X ctx.current=%08X\n",
@@ -2085,7 +2089,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     u32 m = (type == 0) ? method + i * 4 : method;
                     u32 v = vm_read32(dea);
                     u32 la = GCM_LABEL_GUEST_BASE + (s_sema_offset & 0xFFFFu);
-                    { static int sn = 0; if (getenv("GCM_RECDBG") && PS3_LOG_FIRST(sn, 12))
+                    { static int _rd = -1, sn = 0; if (_rd < 0) _rd = getenv("GCM_RECDBG") ? 1 : 0;
+                      if (_rd && PS3_LOG_FIRST(sn, 12))
                         fprintf(stderr, "[SEMA] m=0x%02X v=0x%08X off=0x%X\n", m, v, s_sema_offset); }
                     /* PS3_FTRACE: an acquire this walker sat on is satisfied now. */
                     if (m == 0x68u && s_ft_sema_t0 && vm_read32(la) == v) {
@@ -2410,7 +2415,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * per tick (gcm_ref_push/gcm_ref_publish_one above) so every SET_REFERENCE
      * value stays observable to equality-waiters. The wrap recycle path polls
      * the drained EA. */
-    if (getenv("GCM_DRAINDBG")) {
+    if (s_drain_dbg) {
         static int n2 = 0;
         if (n2++ % s_drain_every == 0)
             fprintf(stderr, "[DRAINEND] %s: %08X -> %08X (%u bytes), put=%08X\n",

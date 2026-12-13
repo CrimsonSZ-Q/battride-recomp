@@ -18,6 +18,9 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -254,6 +257,71 @@ VMX_INL void vmx_vsro(VMX_D, VMX_A, VMX_B) { VMX_ARGS_PREP; int n = (b[15] >> 3)
  * floating point
  * ==================================================================== */
 
+#if defined(__AVX2__) && defined(__FMA__)
+VMX_INL __m128 vmx_ld_ps_be(const void* p) {
+    const __m128i shuf = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    return _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)p), shuf));
+}
+VMX_INL void vmx_st_ps_be(void* p, __m128 v) {
+    const __m128i shuf = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    _mm_storeu_si128((__m128i*)p, _mm_shuffle_epi8(_mm_castps_si128(v), shuf));
+}
+/* VSCR[NJ] (PS3 default ON): denormal inputs/results flush to signed zero.
+ * Besides matching Cell, this keeps x86 off its ~100x-slow denormal path. */
+VMX_INL __m128 vmx_ftz_ps(__m128 v, uint32_t vscr) {
+    if (!(vscr & VMX_NJ)) return v;
+    const __m128i vi  = _mm_castps_si128(v);
+    const __m128i exp = _mm_and_si128(vi, _mm_set1_epi32(0x7F800000));
+    const __m128i den = _mm_cmpeq_epi32(exp, _mm_setzero_si128());
+    const __m128i sgn = _mm_and_si128(vi, _mm_set1_epi32((int)0x80000000u));
+    return _mm_castsi128_ps(_mm_blendv_epi8(vi, sgn, den));
+}
+VMX_INL __m128 vmx_ldf(const void* p, uint32_t vscr) { return vmx_ftz_ps(vmx_ld_ps_be(p), vscr); }
+VMX_INL void   vmx_stf(void* p, __m128 v, uint32_t vscr) { vmx_st_ps_be(p, vmx_ftz_ps(v, vscr)); }
+VMX_INL void vmx_vaddfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) {
+    vmx_stf(d_, _mm_add_ps(vmx_ldf(a_, vscr), vmx_ldf(b_, vscr)), vscr);
+}
+VMX_INL void vmx_vsubfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) {
+    vmx_stf(d_, _mm_sub_ps(vmx_ldf(a_, vscr), vmx_ldf(b_, vscr)), vscr);
+}
+VMX_INL void vmx_vmaxfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) {
+    vmx_stf(d_, _mm_max_ps(vmx_ld_ps_be(a_), vmx_ld_ps_be(b_)), vscr);
+}
+VMX_INL void vmx_vminfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) {
+    vmx_stf(d_, _mm_min_ps(vmx_ld_ps_be(a_), vmx_ld_ps_be(b_)), vscr);
+}
+VMX_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
+    vmx_stf(d_, _mm_fmadd_ps(vmx_ldf(a_, vscr), vmx_ldf(c_, vscr), vmx_ldf(b_, vscr)), vscr);
+}
+VMX_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
+    vmx_stf(d_, _mm_fnmadd_ps(vmx_ldf(a_, vscr), vmx_ldf(c_, vscr), vmx_ldf(b_, vscr)), vscr);
+}
+VMX_INL void vmx_vrefp(VMX_D, VMX_B, uint32_t vscr) {
+    vmx_stf(d_, _mm_div_ps(_mm_set1_ps(1.0f), vmx_ldf(b_, vscr)), vscr);
+}
+VMX_INL void vmx_vrsqrtefp(VMX_D, VMX_B, uint32_t vscr) {
+    vmx_stf(d_, _mm_div_ps(_mm_set1_ps(1.0f), _mm_sqrt_ps(vmx_ldf(b_, vscr))), vscr);
+}
+VMX_INL void vmx_vrfin(VMX_D, VMX_B, uint32_t vscr) {
+    (void)vscr; vmx_st_ps_be(d_, _mm_round_ps(vmx_ld_ps_be(b_), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+}
+VMX_INL void vmx_vrfiz(VMX_D, VMX_B, uint32_t vscr) {
+    (void)vscr; vmx_st_ps_be(d_, _mm_round_ps(vmx_ld_ps_be(b_), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC));
+}
+VMX_INL void vmx_vrfip(VMX_D, VMX_B, uint32_t vscr) {
+    vmx_st_ps_be(d_, _mm_round_ps(vmx_ldf(b_, vscr), _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC));
+}
+VMX_INL void vmx_vrfim(VMX_D, VMX_B, uint32_t vscr) {
+    vmx_st_ps_be(d_, _mm_round_ps(vmx_ldf(b_, vscr), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC));
+}
+#define VMX_FUN(name, expr, flush_in, nanmode) \
+VMX_INL void name(VMX_D, VMX_B, uint32_t vscr) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16]; \
+    for (int i = 0; i < 4; i++) { uint32_t y = vmx_w(b, i); if (flush_in) y = vmx_flush(y, vscr); \
+        float f = vmx_f(y); uint32_t z = vmx_u(expr); \
+        vmx_sw(r, i, nanmode == 2 ? vmx_flush(vmx_vnan1(z, y), vscr) : vmx_fix(z)); } VMX_OUT; }
+VMX_FUN(vmx_vexptefp, exp2f(f), 0, 1)
+VMX_FUN(vmx_vlogefp, log2f(f), 0, 1)
+#else
 #define VMX_FBIN(name, op, flush_in) \
 VMX_INL void name(VMX_D, VMX_A, VMX_B, uint32_t vscr) { VMX_ARGS_PREP; \
     for (int i = 0; i < 4; i++) { uint32_t x = vmx_w(a, i), y = vmx_w(b, i); \
@@ -299,6 +367,7 @@ VMX_FUN(vmx_vrfin, nearbyintf(f), 0, 2)      /* host default rounding: to neares
 VMX_FUN(vmx_vrfiz, truncf(f), 0, 2)
 VMX_FUN(vmx_vrfip, ceilf(f), 1, 2)
 VMX_FUN(vmx_vrfim, floorf(f), 1, 2)
+#endif
 
 /* int <-> float with a 2^uimm scale */
 VMX_INL void vmx_vcfux(VMX_D, VMX_B, unsigned uimm) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
@@ -337,9 +406,30 @@ VMX_CMP(vmx_vcmpgtuw, 4, vmx_w, vmx_sw64, x > y)
 VMX_CMP(vmx_vcmpgtsb, 16, vmx_b, vmx_sb64, (int8_t)x > (int8_t)y)
 VMX_CMP(vmx_vcmpgtsh, 8, vmx_h, vmx_sh64, (int16_t)x > (int16_t)y)
 VMX_CMP(vmx_vcmpgtsw, 4, vmx_w, vmx_sw64, (int32_t)x > (int32_t)y)
+#if defined(__AVX2__) && defined(__FMA__)
+VMX_INL uint32_t vmx_vcmpeqfp(VMX_D, VMX_A, VMX_B) {
+    __m128 c = _mm_cmpeq_ps(vmx_ld_ps_be(a_), vmx_ld_ps_be(b_));
+    _mm_storeu_si128((__m128i*)d_, _mm_castps_si128(c));
+    int m = _mm_movemask_ps(c);
+    return (uint32_t)(((m == 0xF) << 3) | ((m == 0) << 1));
+}
+VMX_INL uint32_t vmx_vcmpgefp(VMX_D, VMX_A, VMX_B) {
+    __m128 c = _mm_cmpge_ps(vmx_ld_ps_be(a_), vmx_ld_ps_be(b_));
+    _mm_storeu_si128((__m128i*)d_, _mm_castps_si128(c));
+    int m = _mm_movemask_ps(c);
+    return (uint32_t)(((m == 0xF) << 3) | ((m == 0) << 1));
+}
+VMX_INL uint32_t vmx_vcmpgtfp(VMX_D, VMX_A, VMX_B) {
+    __m128 c = _mm_cmpgt_ps(vmx_ld_ps_be(a_), vmx_ld_ps_be(b_));
+    _mm_storeu_si128((__m128i*)d_, _mm_castps_si128(c));
+    int m = _mm_movemask_ps(c);
+    return (uint32_t)(((m == 0xF) << 3) | ((m == 0) << 1));
+}
+#else
 VMX_CMP(vmx_vcmpeqfp, 4, vmx_w, vmx_sw64, vmx_f((uint32_t)x) == vmx_f((uint32_t)y))
 VMX_CMP(vmx_vcmpgefp, 4, vmx_w, vmx_sw64, vmx_f((uint32_t)x) >= vmx_f((uint32_t)y))
 VMX_CMP(vmx_vcmpgtfp, 4, vmx_w, vmx_sw64, vmx_f((uint32_t)x) > vmx_f((uint32_t)y))
+#endif
 /* vcmpbfp: bit 31 = !(a <= b), bit 30 = !(a >= -b); CR6 EQ = every lane in bounds */
 VMX_INL uint32_t vmx_vcmpbfp(VMX_D, VMX_A, VMX_B) { VMX_ARGS_PREP; int inb = 1;
     for (int i = 0; i < 4; i++) { float x = vmx_f(vmx_w(a, i)), y = vmx_f(vmx_w(b, i));

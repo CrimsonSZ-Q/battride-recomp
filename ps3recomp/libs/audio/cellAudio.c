@@ -279,8 +279,8 @@ static int audio_backend_init(void)
     wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
     wfx.cbSize          = 0;
 
-    /* Request event-driven mode with a ~20ms buffer */
-    REFERENCE_TIME buf_duration = 200000; /* 20ms in 100ns units */
+    /* Request event-driven mode with a ~60ms buffer */
+    REFERENCE_TIME buf_duration = 600000; /* 60ms in 100ns units */
     s_wasapi_event = CreateEventW(NULL, FALSE, FALSE, NULL);
 
     /* Shared mode only takes the device's own mix format unless the stream
@@ -517,6 +517,10 @@ static void audio_mix_one_block(void)
                 right += center + lfe + rr + sr;
             }
 
+            /* Reject NaN/Inf or torn-read spikes (>8.0f) that cause earrape bursts */
+            if (!(left  >= -8.0f && left  <= 8.0f)) left  = 0.0f;
+            if (!(right >= -8.0f && right <= 8.0f)) right = 0.0f;
+
             s_mix_buffer[s * 2 + 0] += left;
             s_mix_buffer[s * 2 + 1] += right;
         }
@@ -541,10 +545,12 @@ static void audio_mix_one_block(void)
         s_ext_mix_cb(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
     }
 
-    /* Clip to [-1.0, 1.0] */
+    /* Sanitize + soft-clip to [-0.95, 0.95] so NaN/Inf or loud SFX peaks never earrape */
     for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
-        if (s_mix_buffer[i] > 1.0f) s_mix_buffer[i] = 1.0f;
-        if (s_mix_buffer[i] < -1.0f) s_mix_buffer[i] = -1.0f;
+        float x = s_mix_buffer[i];
+        if (!(x >= -16.0f && x <= 16.0f)) { s_mix_buffer[i] = 0.0f; continue; }
+        if (x > 0.85f)       s_mix_buffer[i] = 0.85f + 0.10f * tanhf((x - 0.85f) * 5.0f);
+        else if (x < -0.85f) s_mix_buffer[i] = -0.85f + 0.10f * tanhf((x + 0.85f) * 5.0f);
     }
 }
 
@@ -581,14 +587,11 @@ static void audio_notify_event_queues(void)
 static unsigned __stdcall audio_mix_thread_func(void* arg)
 {
     (void)arg;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     printf("[cellAudio] Mixing thread started\n");
 
-    /* Pace to the device clock. The PS3 consumes one block every 5.33 ms;
-     * the old Sleep(2)/Sleep(5) loop keyed on a queue depth the 1056-frame
-     * WASAPI buffer can never reach, so it mixed ~225 blocks/s and the device
-     * dropped the surplus: 20% of the audio thrown away, and a guest mixer
-     * (GH3's FMOD) that could not keep ahead of the read index played gaps.
-     * With no device, pace on the performance counter instead. */
+    /* Pace to the device clock (and QPC when no device is open). Keep the
+     * mixing thread at TIME_CRITICAL so combat/shader spikes don't starve it. */
     LARGE_INTEGER qf, q0; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
     unsigned long long blocks = 0;
     while (s_mix_thread_running) {
@@ -599,8 +602,6 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
             const long long due = q0.QuadPart +
                 (long long)(blocks * CELL_AUDIO_BLOCK_SAMPLES * qf.QuadPart / CELL_AUDIO_SAMPLE_RATE);
             if (now.QuadPart < due) { Sleep(1); continue; }
-            /* More than 50 ms behind (device just went away, a debugger
-             * stop): drop the backlog instead of mixing it in a burst. */
             if (now.QuadPart - due > qf.QuadPart / 20)
                 q0.QuadPart = now.QuadPart -
                     (long long)(blocks * CELL_AUDIO_BLOCK_SAMPLES * qf.QuadPart / CELL_AUDIO_SAMPLE_RATE);

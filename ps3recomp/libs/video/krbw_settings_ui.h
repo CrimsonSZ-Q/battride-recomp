@@ -30,6 +30,7 @@ typedef struct KrbwSettingsHost {
     int*  p_fsr_mode;      /* 0=Off, 1=AMD FSR 1.0 (EASU + RCAS) */
     int*  p_fsr_sharpness; /* 0..10 (0%..100%, default 8=80%) */
     int*  p_frame_gen;     /* 0=Off, 1=GPU Frame Gen 2x */
+    int*  p_shadows;       /* 0=Off (FPS boost), 1=On (Cast Shadows) */
     int*  p_gpu_idx;       /* 0=Auto (High Performance), 1..gpu_count-1 */
     const char* const* gpu_names; /* index 0 = "Auto (High Performance)", 1.. = GPUs */
     int   gpu_count;

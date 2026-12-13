@@ -172,27 +172,25 @@ static DWORD WINAPI frame_clock(LPVOID)
             }
         }
 
-        /* Tick vblank / flip timers via QPC (honours FPS Limit setting) */
-        int fps_cap = g_use_vulkan ? rsx_vulkan_win32_get_fps_limit() : rsx_d3d12_get_fps_limit();
-        ticks_per_frame = (double)qpc_freq.QuadPart / (fps_cap > 0 ? (double)fps_cap : 60.0);
-        int fired = 0;
-        bool flip_occurred = false;
-        while (now_qpc >= next_tick_qpc && fired < 4) {
-            cellGcmTickVBlank();
-            cellGcmTickFlip();
-            if (cellGcm_take_flip_pending()) {
-                flip_occurred = true;
-            }
-            next_tick_qpc += ticks_per_frame;
-            fired++;
-        }
-        if (fired >= 4 || (now_qpc - next_tick_qpc) > ticks_per_frame * 4.0) {
-            next_tick_qpc = now_qpc;
-        }
-
         if (rsx_ok) {
-            /* Drain all RSX commands that were queued */
+            static const int perf_main = (getenv("PERF") != NULL);
+            static double acc_fifo = 0.0, acc_pres = 0.0, acc_wait = 0.0;
+            static int acc_frames = 0;
+            static LARGE_INTEGER t_prev = {0};
+            LARGE_INTEGER t0, t1, t2;
+            if (perf_main) {
+                QueryPerformanceCounter(&t0);
+                if (t_prev.QuadPart) acc_wait += (double)(t0.QuadPart - t_prev.QuadPart) * 1000.0 / (double)qpc_freq.QuadPart;
+            }
+            /* 1. Drain RSX commands up to the next FIFO flip marker FIRST,
+             *    before ticking VBlank/Flip, so the guest cannot race ahead
+             *    into Frame N+1 while Frame N is still being drained (fixes
+             *    split-frame object flickering). */
             cellGcm_rsx_process_fifo();
+            if (perf_main) {
+                QueryPerformanceCounter(&t1);
+                acc_fifo += (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)qpc_freq.QuadPart;
+            }
 
             int pump_rc = g_use_vulkan ? rsx_vulkan_win32_pump_messages()
                                        : rsx_d3d12_backend_pump_messages();
@@ -202,12 +200,46 @@ static DWORD WINAPI frame_clock(LPVOID)
             }
 
             unsigned fc = cellGcm_flip_request_count();
-            if (flip_occurred || cellGcm_take_flip_pending()) {
+            bool did_present = false;
+            if (cellGcm_take_flip_pending()) {
+                /* Release guest into Frame N+1 NOW so PPU/SPU runs in parallel
+                 * while D3D12 executes present_guest_frame() for Frame N! */
+                cellGcmTickVBlank();
+                cellGcmTickFlip();
                 present_guest_frame();
                 last_flip = fc;
+                did_present = true;
             } else if (last_flip == 0 && fc == 0) {
                 present_guest_frame();
+                did_present = true;
             }
+            if (perf_main) {
+                QueryPerformanceCounter(&t2);
+                t_prev = t2;
+                if (did_present) {
+                    acc_pres += (double)(t2.QuadPart - t1.QuadPart) * 1000.0 / (double)qpc_freq.QuadPart;
+                    if (++acc_frames >= 20) {
+                        fprintf(stderr, "[PERF-MAIN] per-frame avg: fifo=%.1fms present=%.1fms guest_wait=%.1fms\n",
+                                acc_fifo / acc_frames, acc_pres / acc_frames, acc_wait / acc_frames);
+                        acc_fifo = acc_pres = acc_wait = 0.0;
+                        acc_frames = 0;
+                    }
+                }
+            }
+        }
+
+        /* 2. Tick vblank / flip timers AFTER presenting Frame N (honours FPS Limit) */
+        int fps_cap = g_use_vulkan ? rsx_vulkan_win32_get_fps_limit() : rsx_d3d12_get_fps_limit();
+        ticks_per_frame = (double)qpc_freq.QuadPart / (fps_cap > 0 ? (double)fps_cap : 60.0);
+        int fired = 0;
+        while (now_qpc >= next_tick_qpc && fired < 4) {
+            cellGcmTickVBlank();
+            cellGcmTickFlip();
+            next_tick_qpc += ticks_per_frame;
+            fired++;
+        }
+        if (fired >= 4 || (now_qpc - next_tick_qpc) > ticks_per_frame * 4.0) {
+            next_tick_qpc = now_qpc;
         }
     }
     return 0;
@@ -348,6 +380,9 @@ int main(int argc, char** argv)
     ppu_sysprx_register();
     ppu_fs_register();
     lv2_init_syscalls();
+
+    extern void ps3_sampler_start(void);
+    ps3_sampler_start();
 
     g_ps3_guest_caller = harness_guest_caller;
 
