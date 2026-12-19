@@ -545,12 +545,38 @@ static void audio_mix_one_block(void)
         s_ext_mix_cb(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
     }
 
-    /* Sanitize + soft-clip to [-0.95, 0.95] so NaN/Inf or loud SFX peaks never earrape */
-    for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
-        float x = s_mix_buffer[i];
-        if (!(x >= -16.0f && x <= 16.0f)) { s_mix_buffer[i] = 0.0f; continue; }
-        if (x > 0.85f)       s_mix_buffer[i] = 0.85f + 0.10f * tanhf((x - 0.85f) * 5.0f);
-        else if (x < -0.85f) s_mix_buffer[i] = -0.85f + 0.10f * tanhf((x + 0.85f) * 5.0f);
+    /* Sanitize + anti-click smoothing on silent-hole edges + soft-clip to [-0.95, 0.95] */
+    {
+        static float s_prev_l = 0.0f, s_prev_r = 0.0f;
+        static int   s_was_silent = 1;
+        int cur_nz = 0;
+        for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
+            float x = s_mix_buffer[i];
+            if (!(x >= -16.0f && x <= 16.0f)) { s_mix_buffer[i] = 0.0f; continue; }
+            if (x > 0.85f)       x = 0.85f + 0.10f * tanhf((x - 0.85f) * 5.0f);
+            else if (x < -0.85f) x = -0.85f + 0.10f * tanhf((x + 0.85f) * 5.0f);
+            s_mix_buffer[i] = x;
+            if (x > 0.0005f || x < -0.0005f) cur_nz = 1;
+        }
+        if (!cur_nz && !s_was_silent) {
+            /* Smoothly ramp down from last block's ending sample over 64 samples
+             * (~1.3 ms) instead of a hard cliff to 0.0 that causes a harsh click. */
+            for (u32 s = 0; s < 64 && s < CELL_AUDIO_BLOCK_SAMPLES; s++) {
+                float g = 1.0f - (float)(s + 1) / 64.0f;
+                s_mix_buffer[s * 2 + 0] = s_prev_l * g;
+                s_mix_buffer[s * 2 + 1] = s_prev_r * g;
+            }
+        } else if (cur_nz && s_was_silent) {
+            /* Smooth 32-sample (~0.66 ms) fade-in after a silent gap to eliminate pop. */
+            for (u32 s = 0; s < 32 && s < CELL_AUDIO_BLOCK_SAMPLES; s++) {
+                float g = (float)(s + 1) / 32.0f;
+                s_mix_buffer[s * 2 + 0] *= g;
+                s_mix_buffer[s * 2 + 1] *= g;
+            }
+        }
+        s_prev_l = s_mix_buffer[(CELL_AUDIO_BLOCK_SAMPLES - 1) * 2 + 0];
+        s_prev_r = s_mix_buffer[(CELL_AUDIO_BLOCK_SAMPLES - 1) * 2 + 1];
+        s_was_silent = !cur_nz;
     }
 }
 
@@ -590,19 +616,24 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     printf("[cellAudio] Mixing thread started\n");
 
-    /* Pace to the device clock (and QPC when no device is open). Keep the
-     * mixing thread at TIME_CRITICAL so combat/shader spikes don't starve it. */
+    /* Pace to a steady 5.333 ms (256 samples @ 48 kHz) hardware cadence!
+     * Windows shared-mode WASAPI wakes every 10 ms (480 frames); without
+     * per-block pacing we would burst-consume 2 blocks in 0.01 ms and fire
+     * two back-to-back CELL_AUDIO_EVENT_MIX notifications before the guest
+     * SPU mixer can write the second block, leaving 20% silent holes in the
+     * 8-block ring buffer (audible as crackling/keresek during heavy combat). */
     LARGE_INTEGER qf, q0; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
     unsigned long long blocks = 0;
     while (s_mix_thread_running) {
         const int room = audio_backend_room();
         if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { audio_backend_wait(); continue; }
-        if (room < 0) {
+        {
             LARGE_INTEGER now; QueryPerformanceCounter(&now);
             const long long due = q0.QuadPart +
                 (long long)(blocks * CELL_AUDIO_BLOCK_SAMPLES * qf.QuadPart / CELL_AUDIO_SAMPLE_RATE);
             if (now.QuadPart < due) { Sleep(1); continue; }
-            if (now.QuadPart - due > qf.QuadPart / 20)
+            /* More than 20 ms behind: resync instead of burst-draining the ring. */
+            if (now.QuadPart - due > qf.QuadPart / 50)
                 q0.QuadPart = now.QuadPart -
                     (long long)(blocks * CELL_AUDIO_BLOCK_SAMPLES * qf.QuadPart / CELL_AUDIO_SAMPLE_RATE);
         }

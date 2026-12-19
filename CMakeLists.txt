@@ -88,6 +88,7 @@ add_executable(${PROJECT_NAME}
     src/sail_video.cpp
     src/dxc_spirv.cpp
     src/rsx_vulkan_win32.c
+    src/krbw_mods.cpp
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
     ${RECOMP_SOURCES}
@@ -153,6 +154,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 )
 
 if(WIN32)
+    target_include_directories(ps3recomp_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(${PROJECT_NAME} PRIVATE
         dbghelp
         user32
@@ -161,6 +163,9 @@ if(WIN32)
         d3d12
         dxgi
         d3dcompiler
+        comdlg32
+        shell32
+        bcrypt
     )
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dxc/bin/x64/dxcompiler.dll")
         add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD

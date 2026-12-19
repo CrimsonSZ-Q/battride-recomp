@@ -140,6 +140,7 @@ typedef struct {
      * DRAW_LIMIT) would otherwise make every surviving draw read some other
      * object's MVP -- silently transforming it somewhere else entirely. */
     u32 cb_slot;
+    u32 srv_slot;       /* pre-pass: deduplicated SRV table index (DRAW_SRV_BASE + srv_slot*20) */
     u32 rt_mrt[3];      /* colour targets B,C,D (MRT1/2/3), 0 = none. Deferred
                          * shading G-buffers write 3-4 targets in one pass. */
     u32 rt_w, rt_h;     /* surface clip dims at record time (offscreen RT size) */
@@ -6005,9 +6006,16 @@ static void render_frame(void)
      * (tex_slot 1000+idx) -- no guest-memory upload. */
     double _pre0 = perf_on() ? perf_now() : 0.0;
     for (int _i = 0; _i < VP_TEX_SLOTS; _i++) s_d3d.vp_tex[_i].used = 0;
+    /* Per-frame SRV window deduplication: identical texture bindings across
+     * multiple draws (e.g. 40+ identical enemies/particles) share one 20-SRV
+     * window instead of re-calling CreateShaderResourceView() every draw. */
+    typedef struct { u32 hash; u32 draw_idx; u8 used; } FrameSRVSlot;
+    static FrameSRVSlot s_fsrv[512];
+    memset(s_fsrv, 0, sizeof(s_fsrv));
     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &s_d3d.draws[_d];
         if (!dr->is_vp || dr->is_clear) continue;
+        dr->srv_slot = _d;
         /* Debug: RTT_VIEWRT=<hex raw offset> makes display draws sample that
          * offscreen RT at t0 (the composite blit then shows it fullscreen). */
         { static const char* vr = (const char*)1;     /* hoisted: this runs per DRAW */
@@ -6084,10 +6092,71 @@ static void render_frame(void)
                               dr->tex[_u].fmt, dr->fp_addr, dr->vertex_count,
                               dr->vp_x, dr->vp_y, dr->vp_w, dr->vp_h, 10); }
               } }
-        /* Fill this draw's t0-t15 SRV window (DRAW_SRV_BASE + d*16): each unit
-         * resolves to an offscreen RT (sampled directly), an uploaded guest
-         * texture, or a null SRV. */
+        /* Fill this draw's t0-t15 SRV window (DRAW_SRV_BASE + d*20): reuse an
+         * earlier draw's window in this same frame if all 20 bindings match. */
         double _sv0 = perf_on() ? perf_now() : 0.0;
+        u32 _srv_h = 2166136261u ^ dr_cube_mask(dr);
+        for (int _u = 0; _u < RSX_MAX_TEX_UNITS; _u++) {
+            if (dr->tex[_u].set) {
+                _srv_h = (_srv_h ^ (u32)(_u + 1)) * 16777619u;
+                _srv_h = (_srv_h ^ dr->tex[_u].raw) * 16777619u;
+                _srv_h = (_srv_h ^ dr->tex[_u].off) * 16777619u;
+                _srv_h = (_srv_h ^ ((dr->tex[_u].w << 16) ^ dr->tex[_u].h)) * 16777619u;
+                _srv_h = (_srv_h ^ dr->tex[_u].fmt ^ (dr->tex[_u].ctrl1 << 8)) * 16777619u;
+                _srv_h = (_srv_h ^ (dr->tex[_u].mips << 1) ^ (u32)dr->tex[_u].cube) * 16777619u;
+            }
+        }
+        for (int _vu = 0; _vu < RSX_MAX_VTEX_UNITS; _vu++) {
+            if (dr->vtex[_vu].set) {
+                _srv_h = (_srv_h ^ (u32)(_vu + 33)) * 16777619u;
+                _srv_h = (_srv_h ^ dr->vtex[_vu].off ^ dr->vtex[_vu].fmt) * 16777619u;
+                _srv_h = (_srv_h ^ ((dr->vtex[_vu].w << 16) ^ dr->vtex[_vu].h)) * 16777619u;
+            }
+        }
+        int _srv_reused = 0;
+        int _fsrv_free = -1;
+        for (u32 _p = 0; _p < 8u; _p++) {
+            u32 _si = (_srv_h + _p) & 511u;
+            if (!s_fsrv[_si].used) { if (_fsrv_free < 0) _fsrv_free = (int)_si; break; }
+            if (s_fsrv[_si].hash == _srv_h) {
+                const D3D12DrawRecord* prev = &s_d3d.draws[s_fsrv[_si].draw_idx];
+                int eq = (dr_cube_mask(dr) == dr_cube_mask(prev));
+                if (eq) {
+                    for (int _u = 0; _u < RSX_MAX_TEX_UNITS; _u++) {
+                        if (dr->tex[_u].set != prev->tex[_u].set) { eq = 0; break; }
+                        if (dr->tex[_u].set &&
+                            (dr->tex[_u].raw   != prev->tex[_u].raw   ||
+                             dr->tex[_u].off   != prev->tex[_u].off   ||
+                             dr->tex[_u].w     != prev->tex[_u].w     ||
+                             dr->tex[_u].h     != prev->tex[_u].h     ||
+                             dr->tex[_u].fmt   != prev->tex[_u].fmt   ||
+                             dr->tex[_u].pitch != prev->tex[_u].pitch ||
+                             dr->tex[_u].ctrl1 != prev->tex[_u].ctrl1 ||
+                             dr->tex[_u].cube  != prev->tex[_u].cube  ||
+                             dr->tex[_u].mips  != prev->tex[_u].mips)) { eq = 0; break; }
+                    }
+                }
+                if (eq) {
+                    for (int _vu = 0; _vu < RSX_MAX_VTEX_UNITS; _vu++) {
+                        if (dr->vtex[_vu].set != prev->vtex[_vu].set) { eq = 0; break; }
+                        if (dr->vtex[_vu].set &&
+                            (dr->vtex[_vu].off   != prev->vtex[_vu].off   ||
+                             dr->vtex[_vu].w     != prev->vtex[_vu].w     ||
+                             dr->vtex[_vu].h     != prev->vtex[_vu].h     ||
+                             dr->vtex[_vu].fmt   != prev->vtex[_vu].fmt   ||
+                             dr->vtex[_vu].pitch != prev->vtex[_vu].pitch)) { eq = 0; break; }
+                    }
+                }
+                if (eq) {
+                    dr->srv_slot = s_fsrv[_si].draw_idx;
+                    memcpy(dr->tex_rt, prev->tex_rt, sizeof(dr->tex_rt));
+                    memcpy(dr->tex_dsv, prev->tex_dsv, sizeof(dr->tex_dsv));
+                    _srv_reused = 1;
+                    break;
+                }
+            }
+        }
+        if (!_srv_reused) {
         for (int _u = 0; _u < RSX_MAX_TEX_UNITS; _u++) {
             u32 wslot = DRAW_SRV_BASE + _d * DRAW_SRV_STRIDE + (u32)_u;
             dr->tex_rt[_u] = -1;
@@ -6150,13 +6219,6 @@ static void render_frame(void)
                 }
             }
             if (dr->tex[_u].set) {
-                int rt = off_rt_find(dr->tex[_u].raw);
-                if (rt >= 0) {
-                    dr->tex_rt[_u] = rt;
-                    srv_write(wslot, s_d3d.off_rt[rt].res, (DXGI_FORMAT)s_d3d.off_rt[rt].dxgi,
-                              D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
-                    continue;
-                }
                 u32 _bf = dr->tex[_u].fmt & 0x9F;
                 if (dr->tex[_u].off &&
                     (_bf == 0x81 || _bf == 0x85 || _bf == 0x8B ||
@@ -6224,6 +6286,12 @@ static void render_frame(void)
             srv_write(wslot, NULL, DXGI_FORMAT_R32G32B32A32_FLOAT,
                       D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
         }
+        if (_fsrv_free >= 0) {
+            s_fsrv[_fsrv_free].hash = _srv_h;
+            s_fsrv[_fsrv_free].draw_idx = _d;
+            s_fsrv[_fsrv_free].used = 1;
+        }
+        } /* !_srv_reused */
         if (perf_on()) s_perf_srv += perf_now() - _sv0;
         double _ps0 = perf_on() ? perf_now() : 0.0;
         if (dr->fp_addr) {
@@ -6640,7 +6708,7 @@ static void render_frame(void)
                         off_dsv_transition(dz, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 }
                 D3D12_GPU_DESCRIPTOR_HANDLE gh = gh_base;
-                gh.ptr += (u64)(DRAW_SRV_BASE + d * DRAW_SRV_STRIDE) * s_d3d.srv_inc;
+                gh.ptr += (u64)(DRAW_SRV_BASE + dr->srv_slot * DRAW_SRV_STRIDE) * s_d3d.srv_inc;
                 s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, gh);
                 D3D12_GPU_DESCRIPTOR_HANDLE gh_vtex = gh;
                 gh_vtex.ptr += (u64)RSX_MAX_TEX_UNITS * s_d3d.srv_inc;
@@ -8294,12 +8362,16 @@ static int vbc_try_indexed(const rsx_state* state, u32 primitive, u32 first, u32
     u32 idx_need = (primitive == RSX_PRIMITIVE_TRIANGLES) ? count : ((count - 2u) * 3u);
     if (s_d3d.vp_ib_offset + idx_need > MAX_INDICES) return 0;
 
-    /* Scan min/max vertex index for this draw */
+    /* Scan min/max vertex index for this draw (skipping non-zero primitive restart indices) */
+    u32 rst_idx = is_u16 ? (state->restart_index & 0xFFFFu) : state->restart_index;
+    int use_rst = (state->restart_index_enable != 0 && rst_idx != 0u);
+    u32 rst_hits = 0;
     u32 min_i = 0xFFFFFFFFu, max_i = 0;
     if (is_u16) {
         const u8* p = ib_base + (u64)first * 2;
         for (u32 k = 0; k < count; k++) {
             u32 ix = ((u32)p[0] << 8) | p[1]; p += 2;
+            if (use_rst && ix == rst_idx) { rst_hits++; continue; }
             if (ix < min_i) min_i = ix;
             if (ix > max_i) max_i = ix;
         }
@@ -8307,6 +8379,7 @@ static int vbc_try_indexed(const rsx_state* state, u32 primitive, u32 first, u32
         const u8* p = ib_base + (u64)first * 4;
         for (u32 k = 0; k < count; k++) {
             u32 ix = ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3]; p += 4;
+            if (use_rst && ix == rst_idx) { rst_hits++; continue; }
             if (ix < min_i) min_i = ix;
             if (ix > max_i) max_i = ix;
         }
@@ -8394,21 +8467,51 @@ static int vbc_try_indexed(const rsx_state* state, u32 primitive, u32 first, u32
     /* Emit hardware indices into per-frame vp_ib referencing vbc_vb[vb_base_vert..] */
     u32 ib_start = s_d3d.vp_ib_offset;
     u32* ib_dst = (u32*)s_d3d.vp_ib_mapped + (u64)s_d3d.vp_parity * MAX_INDICES + ib_start;
+    u32 emitted_idx = 0;
     if (primitive == RSX_PRIMITIVE_TRIANGLES) {
-        u32 ib_tmp[1024], done = 0;
-        const u8* p = ib_base + (u64)first * idx_sz;
-        while (done < count) {
-            u32 chunk = count - done; if (chunk > 1024) chunk = 1024;
-            for (u32 k = 0; k < chunk; k++) {
-                u32 ix = is_u16 ? (((u32)p[0] << 8) | p[1])
-                                : (((u32)p[0]<<24)|((u32)p[1]<<16)|((u32)p[2]<<8)|p[3]);
-                p += idx_sz;
-                ib_tmp[k] = vb_base_vert + (ix - min_i);
+        if (!rst_hits) {
+            u32 ib_tmp[1024], done = 0;
+            const u8* p = ib_base + (u64)first * idx_sz;
+            while (done < count) {
+                u32 chunk = count - done; if (chunk > 1024) chunk = 1024;
+                for (u32 k = 0; k < chunk; k++) {
+                    u32 ix = is_u16 ? (((u32)p[0] << 8) | p[1])
+                                    : (((u32)p[0]<<24)|((u32)p[1]<<16)|((u32)p[2]<<8)|p[3]);
+                    p += idx_sz;
+                    ib_tmp[k] = vb_base_vert + (ix - min_i);
+                }
+                memcpy(ib_dst + done, ib_tmp, chunk * sizeof(u32));
+                done += chunk;
             }
-            memcpy(ib_dst + done, ib_tmp, chunk * sizeof(u32));
-            done += chunk;
+            emitted_idx = count;
+        } else {
+            u32 ib_tmp[1023], ti = 0;
+            const u8* p = ib_base + (u64)first * idx_sz;
+            for (u32 k = 0; k + 2 < count; k += 3) {
+                u32 v0, v1, v2;
+                if (is_u16) {
+                    v0 = ((u32)p[0] << 8) | p[1];
+                    v1 = ((u32)p[2] << 8) | p[3];
+                    v2 = ((u32)p[4] << 8) | p[5];
+                    p += 6;
+                } else {
+                    v0 = ((u32)p[0]<<24)|((u32)p[1]<<16)|((u32)p[2]<<8)|p[3];
+                    v1 = ((u32)p[4]<<24)|((u32)p[5]<<16)|((u32)p[6]<<8)|p[7];
+                    v2 = ((u32)p[8]<<24)|((u32)p[9]<<16)|((u32)p[10]<<8)|p[11];
+                    p += 12;
+                }
+                if (v0 == rst_idx || v1 == rst_idx || v2 == rst_idx) continue;
+                ib_tmp[ti++] = vb_base_vert + (v0 - min_i);
+                ib_tmp[ti++] = vb_base_vert + (v1 - min_i);
+                ib_tmp[ti++] = vb_base_vert + (v2 - min_i);
+                if (ti == 1023) {
+                    memcpy(ib_dst + emitted_idx, ib_tmp, ti * sizeof(u32));
+                    emitted_idx += ti; ti = 0;
+                }
+            }
+            if (ti > 0) { memcpy(ib_dst + emitted_idx, ib_tmp, ti * sizeof(u32)); emitted_idx += ti; }
         }
-    } else {
+    } else if (!rst_hits) {
         int fan = (primitive == RSX_PRIMITIVE_TRIANGLE_FAN);
         u32 tris = count - 2u;
         u32 ib_tmp[1023], ti = 0, out_pos = 0;
@@ -8430,11 +8533,44 @@ static int vbc_try_indexed(const rsx_state* state, u32 primitive, u32 first, u32
             }
         }
         if (ti > 0) memcpy(ib_dst + out_pos, ib_tmp, ti * sizeof(u32));
+        emitted_idx = idx_need;
+    } else {
+        int fan = (primitive == RSX_PRIMITIVE_TRIANGLE_FAN);
+        u32 ib_tmp[1023], ti = 0;
+        const u8* p = ib_base + (u64)first * idx_sz;
+        u32 r0 = 0, r1 = 0, run = 0;
+        for (u32 k = 0; k < count; k++) {
+            u32 ix = is_u16 ? (((u32)p[0] << 8) | p[1])
+                            : (((u32)p[0]<<24)|((u32)p[1]<<16)|((u32)p[2]<<8)|p[3]);
+            p += idx_sz;
+            if (ix == rst_idx) { run = 0; continue; }
+            if (run == 0) { r0 = ix; run = 1; continue; }
+            if (run == 1) { r1 = ix; run = 2; continue; }
+            u32 v0, v1, v2;
+            if (fan) {
+                v0 = r0; v1 = r1; v2 = ix;
+                r1 = ix;
+            } else {
+                if (((run - 2u) & 1u) == 0u) { v0 = r0; v1 = r1; v2 = ix; }
+                else                         { v0 = r0; v1 = ix; v2 = r1; }
+                r0 = r1; r1 = ix;
+            }
+            run++;
+            if (v0 == v1 || v1 == v2 || v0 == v2) continue;
+            ib_tmp[ti++] = vb_base_vert + (v0 - min_i);
+            ib_tmp[ti++] = vb_base_vert + (v1 - min_i);
+            ib_tmp[ti++] = vb_base_vert + (v2 - min_i);
+            if (ti == 1023) {
+                memcpy(ib_dst + emitted_idx, ib_tmp, ti * sizeof(u32));
+                emitted_idx += ti; ti = 0;
+            }
+        }
+        if (ti > 0) { memcpy(ib_dst + emitted_idx, ib_tmp, ti * sizeof(u32)); emitted_idx += ti; }
     }
 
-    s_d3d.vp_ib_offset += idx_need;
+    s_d3d.vp_ib_offset += emitted_idx;
     *out_ib_first  = ib_start;
-    *out_idx_count = idx_need;
+    *out_idx_count = emitted_idx;
     *out_span      = span;
     return 1;
 }
@@ -9701,6 +9837,10 @@ int rsx_d3d12_backend_pump_messages(void)
         if (msg.message == WM_QUIT) return -1;
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_F1) {
             settings_menu_toggle(s_d3d.hwnd);
+            continue;
+        }
+        if (msg.message == WM_MOUSEWHEEL && krbw_settings_ui_is_open()) {
+            krbw_settings_ui_mouse_wheel(GET_WHEEL_DELTA_WPARAM(msg.wParam));
             continue;
         }
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE &&

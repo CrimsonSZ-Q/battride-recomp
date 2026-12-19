@@ -105,6 +105,8 @@ extern "C" {
 #define NV4097_SET_INDEX_ARRAY_ADDRESS         0x0000181C
 #define NV4097_SET_INDEX_ARRAY_DMA             0x00001820
 #define NV4097_DRAW_INDEX_ARRAY                0x00001824
+#define NV4097_SET_RESTART_INDEX_ENABLE        0x00001DAC
+#define NV4097_SET_RESTART_INDEX               0x00001DB0
 
 /* Vertex attributes */
 #define NV4097_SET_VERTEX_DATA_ARRAY_FORMAT     0x00001740
@@ -333,6 +335,15 @@ typedef struct rsx_state {
     u32 begin_epoch;
     u32 index_array_offset;
     u32 index_array_dma;
+    u32 restart_index_enable;
+    u32 restart_index;
+    /* Coalescing buffer for split DRAW_ARRAYS / DRAW_INDEX_ARRAY chunks inside
+     * a single SET_BEGIN_END(prim) .. SET_BEGIN_END(0) stream (RSX caps each
+     * DRAW_* packet at 256 elements, and cellGcmSetDrawIndexArray splits the
+     * leading cache-line chunk at 8/16/32 indices which isn't a multiple of 3). */
+    u8  pending_draw_kind;  /* 0 = none, 1 = DRAW_ARRAYS, 2 = DRAW_INDEX_ARRAY */
+    u32 pending_draw_first;
+    u32 pending_draw_count;
 
     /* Shader state */
     /* RSX viewport transform (SET_VIEWPORT_OFFSET 0x0A20 / _SCALE 0x0A30,

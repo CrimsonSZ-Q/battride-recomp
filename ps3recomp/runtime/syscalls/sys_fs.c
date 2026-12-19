@@ -298,6 +298,15 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
             snprintf(host_path, (size_t)host_path_size, "%s", alt2);
     }
     ps3_vfs_ps3game_fallback(host_path, (size_t)host_path_size);
+#ifdef _WIN32
+    {
+        extern int krbw_mod_resolve_override(const char* host_path, char* out_path, size_t out_cap);
+        char mod_path[1024];
+        if (krbw_mod_resolve_override(host_path, mod_path, sizeof(mod_path))) {
+            snprintf(host_path, (size_t)host_path_size, "%s", mod_path);
+        }
+    }
+#endif
 }
 
 /* ---------------------------------------------------------------------------

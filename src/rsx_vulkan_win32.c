@@ -3004,6 +3004,10 @@ int rsx_vulkan_win32_pump_messages(void)
             vk_settings_toggle(s_vk.hwnd);
             continue;
         }
+        if (msg.message == WM_MOUSEWHEEL && krbw_settings_ui_is_open()) {
+            krbw_settings_ui_mouse_wheel(GET_WHEEL_DELTA_WPARAM(msg.wParam));
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageA(&msg);
     }

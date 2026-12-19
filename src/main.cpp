@@ -7,6 +7,7 @@
 #include "ppu_recomp.h"
 #include "win32_compat.h"
 #include "rsx_vulkan_win32.h"
+#include "krbw_mods.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -358,6 +359,11 @@ int main(int argc, char** argv)
     const char* sfo_path = "game/disc/PS3_GAME/PARAM.SFO";
     cellGame_init_from_paramsfo(sfo_path);
 
+#ifdef _WIN32
+    /* Initialize non-destructive Mod Manager (mods/mods.ini) */
+    krbw_mods_init();
+#endif
+
     if (!alloc_guest_vm()) {
         fprintf(stderr, "ERROR: Could not reserve guest address space!\n");
         return 1;
@@ -370,6 +376,9 @@ int main(int argc, char** argv)
         return 1;
     }
     printf("[elf] Loaded binary: %s (Entry OPD: 0x%08X)\n", elf_file, entry);
+#ifdef _WIN32
+    krbw_mods_apply_eboot_overlay(vm_base);
+#endif
 
     printf("[init] Registering recompiled PPU functions...\n");
     ppu_recomp_register();

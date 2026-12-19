@@ -205,6 +205,15 @@ static int translate_path(const char* ps3_path, char* host_buf, size_t buf_size)
 
     extern void ps3_vfs_ps3game_fallback(char* path, size_t cap);
     ps3_vfs_ps3game_fallback(translated, sizeof(translated));
+#ifdef _WIN32
+    {
+        extern int krbw_mod_resolve_override(const char* host_path, char* out_path, size_t out_cap);
+        char mod_path[CELL_FS_MAX_FS_PATH_LENGTH];
+        if (krbw_mod_resolve_override(translated, mod_path, sizeof(mod_path))) {
+            snprintf(translated, sizeof(translated), "%s", mod_path);
+        }
+    }
+#endif
     const size_t final_size = strlen(translated) + 1;
     if (final_size > buf_size) {
         host_buf[0] = '\0';

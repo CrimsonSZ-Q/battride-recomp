@@ -125,6 +125,9 @@ static void guest_strcpy(char* dst, uint32_t gaddr, size_t cap)
 /* Defined in runtime/syscalls/sys_fs.c -- shared by all three path
  * translators. (extern "C" is ill-formed at block scope.) */
 extern "C" void ps3_vfs_ps3game_fallback(char* path, size_t cap);
+#ifdef _WIN32
+extern "C" int krbw_mod_resolve_override(const char* host_path, char* out_path, size_t out_cap);
+#endif
 
 /* Translate a guest path to a host path under ppu_vfs_root. Known PS3 mount
  * prefixes are stripped; the rest is appended to the root. */
@@ -140,6 +143,15 @@ static void host_path(char* out, size_t cap, const char* guest)
     if (hdd0_root && strncmp(guest, "/dev_hdd0/", 10) == 0) {
         snprintf(out, cap, "%s/%s", hdd0_root, guest + 10);
         for (char* p = out; *p; p++) if (*p == '\\') *p = '/';
+#ifdef _WIN32
+        {
+            char mod_path[1024];
+            if (krbw_mod_resolve_override(out, mod_path, sizeof(mod_path))) {
+                snprintf(out, cap, "%s", mod_path);
+                for (char* p = out; *p; p++) if (*p == '\\') *p = '/';
+            }
+        }
+#endif
         return;
     }
 
@@ -198,6 +210,15 @@ static void host_path(char* out, size_t cap, const char* guest)
     snprintf(out, cap, "%s/%s", ppu_vfs_root, rel);
     for (char* p = out; *p; p++) if (*p == '\\') *p = '/';
     ps3_vfs_ps3game_fallback(out, cap);
+#ifdef _WIN32
+    {
+        char mod_path[1024];
+        if (krbw_mod_resolve_override(out, mod_path, sizeof(mod_path))) {
+            snprintf(out, cap, "%s", mod_path);
+            for (char* p = out; *p; p++) if (*p == '\\') *p = '/';
+        }
+    }
+#endif
 }
 
 /* ---- fd / dir handle tables ---- */

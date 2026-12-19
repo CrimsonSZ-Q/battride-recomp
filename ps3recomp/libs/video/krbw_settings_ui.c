@@ -12,6 +12,7 @@
 #ifdef _WIN32
 
 #include "krbw_settings_ui.h"
+#include "krbw_mods.h"
 #include "cellPad.h"
 
 #include <stdio.h>
@@ -42,12 +43,12 @@
 #define UI_ALPHA        226  /* ~89% opacity translucent overlay */
 
 /* Top angled tab bar geometry (matches sketch) */
-#define TAB_COUNT       3
+#define TAB_COUNT       4
 #define TAB_Y           22
 #define TAB_H           38
 #define TAB_START_X     252
-#define TAB_W           184
-#define TAB_SLANT       22   /* diagonal '/' slant in pixels */
+#define TAB_W           148
+#define TAB_SLANT       20   /* diagonal '/' slant in pixels */
 
 /* Main list geometry (full-width under SETTINGS, no left sidebar) */
 #define LIST_X          40
@@ -63,6 +64,7 @@
 static const char* s_tab_names[TAB_COUNT] = {
     "Display",
     "Controller",
+    "Mods",
     "Game"
 };
 
@@ -151,6 +153,7 @@ static int ui_row_count(int tab)
 {
     if (tab == 0) return 15;
     if (tab == 1) return 3 + cellPad_get_bind_count();
+    if (tab == 2) return 3 + krbw_mods_count();
     return 5;
 }
 
@@ -364,6 +367,33 @@ static void ui_get_row(int tab, int row,
             }
         }
     } else if (tab == 2) {
+        if (row == 0) {
+            snprintf(label, lsz, "Install Mod (.pkg / .zip)");
+            snprintf(val, vsz, "Browse & Install");
+            *tag = "action"; *tag_col = COL_ACTION;
+            snprintf(desc, dsz, "Select a PS3 .pkg (Retail or Debug) or .zip mod archive to install non-destructively into mods/.");
+        } else if (row == 1) {
+            snprintf(label, lsz, "Open Mods Folder");
+            snprintf(val, vsz, "mods\\");
+            *tag = "action"; *tag_col = COL_CYAN;
+            snprintf(desc, dsz, "Open the mods folder in Windows Explorer to inspect or drop unpacked mod folders.");
+        } else if (row == 2) {
+            snprintf(label, lsz, "Refresh Mod List");
+            snprintf(val, vsz, "%d installed (%d active)", krbw_mods_count(), krbw_mods_enabled_count());
+            *tag = "action"; *tag_col = COL_GREEN;
+            snprintf(desc, dsz, "Rescan mods/ for newly added or removed mod folders.");
+        } else {
+            KrbwModInfo mi;
+            if (krbw_mods_get(row - 3, &mi)) {
+                snprintf(label, lsz, "%s", mi.name);
+                snprintf(val, vsz, "%s  [%s, %d files]",
+                         mi.enabled ? "ON" : "OFF", mi.source, mi.file_count);
+                *tag = mi.enabled ? "enabled" : "disabled";
+                *tag_col = mi.enabled ? COL_GREEN : COL_TEXT_MUTED;
+                snprintf(desc, dsz, "Click or press Enter/Left/Right to toggle ON/OFF. Press Delete or Right-Click to uninstall. Restart Game to apply.");
+            }
+        }
+    } else if (tab == 3) {
         switch (row) {
         case 0:
             snprintf(label, lsz, "Restart Game");
@@ -520,7 +550,39 @@ static void ui_change_row(int delta, int activate)
             for (int vk = 0; vk < 256; vk++)
                 s_ui.prev_down[vk] = (GetAsyncKeyState(vk) & 0x8000) ? 1 : 0;
         }
-    } else if (tab == 2 && activate) {
+    } else if (tab == 2) {
+        if (row == 0 && activate) {
+            char msg[256] = {0};
+            /* Temporarily clear topmost so Windows Open File dialog sits cleanly in front */
+            if (s_ui.hwnd) SetWindowPos(s_ui.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            int r = krbw_mods_browse_and_install(s_ui.hwnd, msg, sizeof(msg));
+            if (s_ui.hwnd) {
+                SetWindowPos(s_ui.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                SetForegroundWindow(s_ui.hwnd);
+                SetFocus(s_ui.hwnd);
+            }
+            if (r > 0) {
+                s_ui.restart_dirty = 1;
+                ui_set_toast(msg);
+                ui_ensure_visible();
+            } else if (r < 0) {
+                ui_set_toast(msg[0] ? msg : "Mod installation failed.");
+            }
+        } else if (row == 1 && activate) {
+            krbw_mods_open_folder();
+            ui_set_toast("Opened mods/ folder in Explorer.");
+        } else if (row == 2 && activate) {
+            krbw_mods_refresh();
+            ui_ensure_visible();
+            ui_set_toast("Mod list refreshed.");
+        } else if (row >= 3) {
+            int st = krbw_mods_toggle(row - 3);
+            if (st >= 0) {
+                s_ui.restart_dirty = 1;
+                ui_set_toast(st ? "Mod enabled (Restart Game to apply)." : "Mod disabled (Restart Game to apply).");
+            }
+        }
+    } else if (tab == 3 && activate) {
         if (row == 0) {
             ui_restart_game();
         } else if (row == 1) {
@@ -665,7 +727,15 @@ static void ui_paint(HWND hwnd)
 
     /* Main full-width minimalist settings rows */
     int n = ui_row_count(s_ui.tab);
-    ui_ensure_visible();
+    /* Clamp sel & scroll to valid bounds without overriding mouse-wheel scroll */
+    if (s_ui.sel < 0) s_ui.sel = 0;
+    if (s_ui.sel >= n) s_ui.sel = n - 1;
+    {
+        int max_scroll = n - VISIBLE_ROWS;
+        if (max_scroll < 0) max_scroll = 0;
+        if (s_ui.scroll > max_scroll) s_ui.scroll = max_scroll;
+        if (s_ui.scroll < 0) s_ui.scroll = 0;
+    }
     char sel_desc[256] = {0};
 
     for (int vi = 0; vi < VISIBLE_ROWS; vi++) {
@@ -703,8 +773,8 @@ static void ui_paint(HWND hwnd)
         /* Label (left) */
         SelectObject(mem, selected ? s_ui.f_bold : s_ui.f_item);
         SetTextColor(mem, selected ? COL_TEXT_PRI : RGB(214, 224, 238));
-        RECT rl = { LIST_X + 18, ry, LIST_X + 340, ry + ROW_H - 2 };
-        DrawTextA(mem, label, -1, &rl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT rl = { LIST_X + 18, ry, LIST_X + 345, ry + ROW_H - 2 };
+        DrawTextA(mem, label, -1, &rl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         /* Value (middle-right) */
         char vfmt[160];
@@ -724,16 +794,16 @@ static void ui_paint(HWND hwnd)
         }
     }
 
-    /* Subtle vertical scrollbar for scrollable Controller keybinds list */
+    /* Vertical scrollbar for scrollable lists (Display, Controller, Mods) */
     if (n > VISIBLE_ROWS) {
         int tx = LIST_X + LIST_W + 8;
         int ty = LIST_Y;
         int th = VISIBLE_ROWS * ROW_H - 2;
-        ui_fill_rect(mem, tx, ty, 3, th, COL_DIVIDER);
+        ui_fill_rect(mem, tx, ty, 5, th, COL_DIVIDER);
         int sh = (th * VISIBLE_ROWS) / n;
-        if (sh < 24) sh = 24;
+        if (sh < 28) sh = 28;
         int sy = ty + ((th - sh) * s_ui.scroll) / (n - VISIBLE_ROWS);
-        ui_fill_rect(mem, tx, sy, 3, sh, COL_CYAN);
+        ui_fill_rect(mem, tx, sy, 5, sh, COL_CYAN);
     }
 
     /* Description / Toast / Restart Notice strip */
@@ -808,6 +878,51 @@ static int ui_hit_row(int mx, int my)
     return -1;
 }
 
+static void ui_delete_selected_mod(int row)
+{
+    if (s_ui.tab != 2 || row < 3) return;
+    KrbwModInfo mi;
+    if (!krbw_mods_get(row - 3, &mi)) return;
+    char prompt[256];
+    snprintf(prompt, sizeof(prompt),
+             "Uninstall mod \"%s\"?\n\nThis will delete mods\\%s from disk.",
+             mi.name, mi.folder);
+    if (s_ui.hwnd) SetWindowPos(s_ui.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    int ans = MessageBoxA(s_ui.hwnd, prompt, "Uninstall Mod", MB_YESNO | MB_ICONWARNING);
+    if (s_ui.hwnd) {
+        SetWindowPos(s_ui.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        SetForegroundWindow(s_ui.hwnd);
+        SetFocus(s_ui.hwnd);
+    }
+    if (ans == IDYES) {
+        if (krbw_mods_delete(row - 3)) {
+            s_ui.restart_dirty = 1;
+            ui_ensure_visible();
+            ui_set_toast("Mod uninstalled (Restart Game to apply).");
+            if (s_ui.hwnd) InvalidateRect(s_ui.hwnd, NULL, FALSE);
+        }
+    }
+}
+
+void krbw_settings_ui_mouse_wheel(int delta)
+{
+    if (!s_ui.hwnd || !IsWindow(s_ui.hwnd)) return;
+    int n = ui_row_count(s_ui.tab);
+    if (n <= VISIBLE_ROWS) return;
+    int steps = -(delta / WHEEL_DELTA);
+    if (steps == 0) steps = (delta > 0) ? -1 : 1;
+    s_ui.scroll += steps;
+    int max_s = n - VISIBLE_ROWS;
+    if (s_ui.scroll < 0) s_ui.scroll = 0;
+    if (s_ui.scroll > max_s) s_ui.scroll = max_s;
+    /* Keep hover highlight aligned with cursor position after scrolling */
+    POINT pt;
+    if (GetCursorPos(&pt) && ScreenToClient(s_ui.hwnd, &pt)) {
+        s_ui.hover_row = ui_hit_row(pt.x, pt.y);
+    }
+    InvalidateRect(s_ui.hwnd, NULL, FALSE);
+}
+
 /* ---------------------------------------------------------------------------
  * Window Procedure
  * -------------------------------------------------------------------------*/
@@ -831,6 +946,7 @@ static LRESULT CALLBACK krbw_ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         return 0;
     }
     case WM_LBUTTONDOWN: {
+        SetFocus(hwnd);
         if (s_ui.rebind_idx >= 0) return 0;
         int mx = (int)(short)LOWORD(lp), my = (int)(short)HIWORD(lp);
         int ht = ui_hit_tab(mx, my);
@@ -848,16 +964,19 @@ static LRESULT CALLBACK krbw_ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         }
         return 0;
     }
-    case WM_MOUSEWHEEL: {
-        int dz = GET_WHEEL_DELTA_WPARAM(wp);
-        int n = ui_row_count(s_ui.tab);
-        if (n > VISIBLE_ROWS) {
-            s_ui.scroll += (dz > 0) ? -2 : 2;
-            int max_s = n - VISIBLE_ROWS;
-            if (s_ui.scroll < 0) s_ui.scroll = 0;
-            if (s_ui.scroll > max_s) s_ui.scroll = max_s;
-            InvalidateRect(hwnd, NULL, FALSE);
+    case WM_RBUTTONDOWN: {
+        SetFocus(hwnd);
+        if (s_ui.rebind_idx >= 0) return 0;
+        int mx = (int)(short)LOWORD(lp), my = (int)(short)HIWORD(lp);
+        int hr = ui_hit_row(mx, my);
+        if (s_ui.tab == 2 && hr >= 3) {
+            s_ui.sel = hr;
+            ui_delete_selected_mod(hr);
         }
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        krbw_settings_ui_mouse_wheel(GET_WHEEL_DELTA_WPARAM(wp));
         return 0;
     }
     case WM_KEYDOWN: {
@@ -882,13 +1001,17 @@ static LRESULT CALLBACK krbw_ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         if (wp == VK_LEFT)  { ui_change_row(-1, 0); return 0; }
         if (wp == VK_RIGHT) { ui_change_row( 1, 0); return 0; }
         if (wp == VK_RETURN || wp == VK_SPACE) { ui_change_row(1, 1); return 0; }
+        if (wp == VK_DELETE && s_ui.tab == 2 && s_ui.sel >= 3) {
+            ui_delete_selected_mod(s_ui.sel);
+            return 0;
+        }
         if (wp == VK_TAB) {
             s_ui.tab = (s_ui.tab + 1) % TAB_COUNT;
             s_ui.sel = 0; s_ui.scroll = 0;
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         }
-        if (wp >= '1' && wp <= '3') {
+        if (wp >= '1' && wp <= '4') {
             s_ui.tab = (int)(wp - '1');
             s_ui.sel = 0; s_ui.scroll = 0;
             InvalidateRect(hwnd, NULL, FALSE);
@@ -899,7 +1022,7 @@ static LRESULT CALLBACK krbw_ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     case WM_TIMER:
         if (wp == IDT_UI_POLL) {
             static int s_tick = 0;
-            if ((++s_tick % 16) == 0 && (s_ui.tab == 1 || s_ui.tab == 2))
+            if ((++s_tick % 16) == 0 && (s_ui.tab == 1 || s_ui.tab == 3))
                 InvalidateRect(hwnd, NULL, FALSE);
             if (s_ui.rebind_idx >= 0) {
                 for (int vk = 8; vk <= 254; vk++) {

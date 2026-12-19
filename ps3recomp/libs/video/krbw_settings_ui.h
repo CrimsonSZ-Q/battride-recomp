@@ -51,6 +51,9 @@ void krbw_settings_ui_close(void);
 /* Returns 1 if the overlay window is currently open. */
 int  krbw_settings_ui_is_open(void);
 
+/* Scroll the currently open settings tab via mouse wheel delta (e.g. +/-120). */
+void krbw_settings_ui_mouse_wheel(int delta);
+
 #ifdef __cplusplus
 }
 #endif

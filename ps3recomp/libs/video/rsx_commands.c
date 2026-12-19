@@ -79,6 +79,7 @@ void rsx_state_init(rsx_state* state)
 
     /* Default stencil: sensible initial values */
     state->stencil_func = 0x0207; /* ALWAYS */
+    state->restart_index = 0xFFFFFFFFu;
     state->stencil_ref = 0;
     state->stencil_mask = 0xFF;
     state->stencil_op_fail = 0x1E00;  /* KEEP */
@@ -104,6 +105,26 @@ void rsx_state_init(rsx_state* state)
     state->color_mask_dirty = 1;
     state->alpha_dirty = 1;
     state->shader_dirty = 1;
+}
+
+static void rsx_flush_pending_draw(rsx_state* state)
+{
+    if (!state || !state->pending_draw_kind) return;
+    u8  kind  = state->pending_draw_kind;
+    u32 first = state->pending_draw_first;
+    u32 count = state->pending_draw_count;
+    state->pending_draw_kind  = 0;
+    state->pending_draw_first = 0;
+    state->pending_draw_count = 0;
+    if (kind == 1) {
+        ps3_ms("rsx:draw_arrays");
+        if (s_backend && s_backend->draw_arrays)
+            s_backend->draw_arrays(s_backend->userdata, state->primitive_type, first, count);
+    } else if (kind == 2) {
+        ps3_ms("rsx:draw_indexed");
+        if (s_backend && s_backend->draw_indexed)
+            s_backend->draw_indexed(s_backend->userdata, state->primitive_type, first, count);
+    }
 }
 
 /* ---------------------------------------------------------------------------
@@ -747,6 +768,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
 
     /* Draw */
     if (method == NV4097_SET_BEGIN_END) {
+        rsx_flush_pending_draw(state);
         if (data != 0) {
             state->primitive_type = data;
             state->in_begin_end = 1;
@@ -821,6 +843,18 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
                 }
             }
         }
+        if (state->in_begin_end && state->pending_draw_kind == 1 &&
+            state->pending_draw_first + state->pending_draw_count == first) {
+            state->pending_draw_count += count;
+            return 0;
+        }
+        rsx_flush_pending_draw(state);
+        if (state->in_begin_end) {
+            state->pending_draw_kind  = 1;
+            state->pending_draw_first = first;
+            state->pending_draw_count = count;
+            return 0;
+        }
         ps3_ms("rsx:draw_arrays");
         if (s_backend && s_backend->draw_arrays)
             s_backend->draw_arrays(s_backend->userdata, state->primitive_type, first, count);
@@ -835,11 +869,21 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         return 0;
     }
     if (method == NV4097_SET_INDEX_ARRAY_ADDRESS) {
+        rsx_flush_pending_draw(state);
         state->index_array_offset = data;
         return 0;
     }
     if (method == NV4097_SET_INDEX_ARRAY_DMA) {
+        rsx_flush_pending_draw(state);
         state->index_array_dma = data;
+        return 0;
+    }
+    if (method == NV4097_SET_RESTART_INDEX_ENABLE) {
+        state->restart_index_enable = data & 1u;
+        return 0;
+    }
+    if (method == NV4097_SET_RESTART_INDEX) {
+        state->restart_index = data;
         return 0;
     }
     if (method == NV4097_DRAW_INDEX_ARRAY) {
@@ -847,6 +891,18 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         u32 first = data & 0xFFFFFF;
         u32 count = ((data >> 24) & 0xFF) + 1;
         { static int _d=0; if (PS3_LOG_FIRST(_d, 8)) fprintf(stderr, "[RSX] DRAW_INDEX_ARRAY prim=%u first=%u count=%u idxoff=0x%X dma=0x%X\n", state->primitive_type, first, count, state->index_array_offset, state->index_array_dma); }
+        if (state->in_begin_end && state->pending_draw_kind == 2 &&
+            state->pending_draw_first + state->pending_draw_count == first) {
+            state->pending_draw_count += count;
+            return 0;
+        }
+        rsx_flush_pending_draw(state);
+        if (state->in_begin_end) {
+            state->pending_draw_kind  = 2;
+            state->pending_draw_first = first;
+            state->pending_draw_count = count;
+            return 0;
+        }
         ps3_ms("rsx:draw_indexed");
         if (s_backend && s_backend->draw_indexed)
             s_backend->draw_indexed(s_backend->userdata, state->primitive_type,
